@@ -200,6 +200,7 @@ async function load() {
   } catch (e) { toast(e.message); if (S.view === 'drive' && S.path) { S.path = ''; S.items = []; return nav('drive', ''); } S.items = []; }
   render();
   if (S.user && Q.oldFor !== S.user.name) { pendLoad(); if (Q.old.length && canEdit()) uploadPanel(); }
+  checkShared();
   clearInterval(statsTimer); statsTimer = setInterval(refreshStats, 30000);
 }
 async function refreshStats() {
@@ -575,6 +576,37 @@ async function phoneCleanup() {
   ok.forEach(u => { u.phone = 'asked'; });
   try { NATIVE.deleteFiles(JSON.stringify(ok.map(u => ({ name: u.file.name, size: u.size })))); } catch { ok.forEach(u => { u.phone = null; }); }
 }
+// Android app: photos / videos / files shared to Damaniya Cloud from Gallery, Files, WhatsApp …
+let shareOpen = false;
+async function checkShared() {
+  if (!NATIVE || !NATIVE.sharedCount || !S.user || shareOpen) return;
+  let n = 0; try { n = NATIVE.sharedCount(); } catch { /* older app */ }
+  if (!n) return;
+  if (!canEdit()) { toast('Your account can only view files, so shared items cannot be uploaded.'); try { NATIVE.clearShared(); } catch { /* ignore */ } return; }
+  shareOpen = true;
+  // start in the folder this person uploads into most; their other favourite folders are one tap away
+  let fav = { top: [] }; try { fav = await api('GET', '/api/upload/folders'); } catch { /* no history */ }
+  let dir = fav.top.length ? fav.top[0].dir : (S.view === 'drive' ? S.path : '');
+  const where = h('b', {}, dir || 'My Drive');
+  const chipBox = h('div', { class: 'fav-folders' });
+  const drawChips = () => chipBox.replaceChildren(...fav.top.map(f => h('button', { class: 'btn small' + (f.dir === dir ? ' primary' : ''), onclick: () => { dir = f.dir; where.textContent = dir || 'My Drive'; drawChips(); } }, '📁 ' + (f.dir ? f.dir.split('/').pop() : 'My Drive'))));
+  drawChips();
+  const start = () => {
+    const inp = h('input', { type: 'file', multiple: true, accept: 'dc-shared/*', style: 'position:fixed;left:-9999px;opacity:0' });
+    document.body.append(inp);
+    inp.onchange = () => { const keep = S.path; S.path = dir; uploadFiles([...inp.files].map(f => ({ file: f, rel: f.name }))); S.path = keep; shareOpen = false; setTimeout(() => inp.remove(), 60000); };
+    inp.addEventListener('cancel', () => { shareOpen = false; inp.remove(); });
+    inp.click();
+  };
+  modal(`Upload ${n} item${n === 1 ? '' : 's'}`, h('div', { style: 'display:grid;gap:8px' },
+    h('p', {}, 'Shared to Damaniya Cloud. They will be uploaded into: ', where),
+    fav.top.length > 1 ? h('p', { class: 'muted', style: 'margin:0' }, 'Your usual folders:') : null,
+    fav.top.length > 1 ? chipBox : null,
+    h('button', { class: 'btn', onclick: async () => { const d = await mPickFolder(dir); if (d != null) { dir = d; where.textContent = d || 'My Drive'; drawChips(); } } }, '📂 Choose another folder'),
+    phoneDelete() ? h('p', { class: 'muted' }, '🗑️ After uploading they will be deleted from this phone (your setting).') : null),
+  [{ text: 'Cancel', run: () => { shareOpen = false; try { NATIVE.clearShared(); } catch { /* ignore */ } } }, { text: 'Upload', cls: 'primary', run: () => start() }]);
+}
+window.dcShared = () => checkShared();
 window.dcPhoneDeleted = (n, ok) => toast(ok && n ? `Deleted ${n} uploaded file${n === 1 ? '' : 's'} from this phone ✓` : 'Nothing was deleted from this phone.');
 function phoneDeleteDialog() {
   const on = !!(S.user.prefs && S.user.prefs.deleteAfterUpload);
