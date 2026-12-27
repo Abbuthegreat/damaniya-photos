@@ -561,7 +561,9 @@ function nativeBusy(on, text) { if (!NATIVE || !NATIVE.setBusy) return; const k 
 // Android app + "Delete from phone after upload" ON: delete exactly the files the cloud has confirmed
 async function phoneCleanup() {
   if (!phoneDelete()) return;
-  const cand = Q.list.filter(u => (u.state === 'done' || u.state === 'skip') && !u.phone && u.file);
+  // never touch a file whose name+size also belongs to something that did NOT upload (failed / still waiting / given up)
+  const notUp = new Set(Q.list.concat(Q.gone || []).filter(u => u.state !== 'done' && u.state !== 'skip').map(u => (u.file ? u.file.name : u.rel) + '|' + u.size));
+  const cand = Q.list.filter(u => (u.state === 'done' || u.state === 'skip') && !u.phone && u.file && !notUp.has(u.file.name + '|' + u.size));
   if (!cand.length) return;
   cand.forEach(u => { u.phone = 'checking'; });
   const ok = [];
@@ -677,6 +679,8 @@ async function closePanel() {
   const left = Q.list.filter(x => x.state === 'fail' || x.state === 'retry');
   if (left.length && !(await confirmBox('Stop these uploads?', `${left.length} file${left.length === 1 ? ' has' : 's have'} not uploaded yet. Close and forget ${left.length === 1 ? 'it' : 'them'}?`, 'Forget them', true))) return;
   left.forEach(x => { x.state = 'gone'; });
+  Q.gone = (Q.gone || []).concat(left).slice(-5000);       // remembered so phoneCleanup still knows they did not upload
+  phoneCleanup();   // the ones that did upload can still be removed from the phone (it picks them before they leave the list)
   Q.list = Q.list.filter(x => ['check', 'wait', 'up'].includes(x.state));
   Q.list.forEach(x => { x.el = null; });
   if (Q.panel) { Q.panel.remove(); Q.panel = null; }
@@ -1153,7 +1157,7 @@ function sheet(title, rows, onCancel) {
   const bg = h('div', { class: 'm-sheet-bg', onclick: e => { if (e.target === bg) closeSheet(true); } });
   const panel = h('div', { class: 'm-sheet', role: 'dialog' }, h('div', { class: 'grab' }), title ? h('h4', {}, title) : null,
     rows.map(r => !r ? h('hr') : h('button', { class: 'm-srow' + (r.danger ? ' danger' : ''), onclick: () => { closeSheet(false); setTimeout(() => r.on && r.on(), 10); } },
-      h('span', { class: 'ic' }, r.icon || '•'), h('span', { class: 'lb' }, r.label), r.sub ? h('small', { class: 'muted' }, r.sub) : null)));
+      h('span', { class: 'ic' }, r.icon || '•'), h('span', { class: 'lb' }, h('span', { class: 'lb-t' }, r.label), r.sub ? h('small', { class: 'muted lb-s' }, r.sub) : null))));
   bg.append(panel); document.body.append(bg);
   let y0 = null;
   panel.addEventListener('touchstart', e => { if (panel.scrollTop <= 0) y0 = e.touches[0].clientY; }, { passive: true });
@@ -1414,7 +1418,16 @@ function maybeFit() {
 }
 if (window.visualViewport) window.visualViewport.addEventListener('resize', maybeFit);
 addEventListener('orientationchange', () => setTimeout(fitScreen, 350));
-addEventListener('resize', () => { if (isMobile() && S.user) { clearTimeout(window.__rr); window.__rr = setTimeout(render, 250); } });
+// re-draw only when the width changes (phone rotated / window resized). The on-screen keyboard only changes the height:
+// re-drawing then would replace the text box being typed in, close the keyboard, and loop (search tab bug).
+let lastW = innerWidth;
+addEventListener('resize', () => {
+  if (!isMobile() || !S.user) return;
+  if (Math.abs(innerWidth - lastW) < 2) return;
+  const a = document.activeElement; if (a && /^(INPUT|TEXTAREA)$/.test(a.tagName)) { lastW = innerWidth; return; }
+  lastW = innerWidth;
+  clearTimeout(window.__rr); window.__rr = setTimeout(render, 250);
+});
 if (PHOTOS) addEventListener('load', boot); else boot();
 
 // no text selection / long-press menu anywhere except typing boxes

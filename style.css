@@ -310,3 +310,7 @@ input::selection,textarea::selection{background:#b3d4fc}
 .uploads .pnote{padding:6px 14px;font-size:12px;border-top:1px solid var(--line)}
 .fav-folders{display:flex;flex-wrap:wrap;gap:6px}
 .fav-folders .btn{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* menu rows: the note always sits under the label (never squeezes it), same on every screen size */
+.m-srow .lb{display:flex;flex-direction:column;gap:2px;overflow-wrap:normal;word-break:normal}
+.m-srow .lb-t{line-height:1.25}
+.m-srow .lb-s{font-size:13px;line-height:1.3}
