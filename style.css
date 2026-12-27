@@ -299,3 +299,11 @@ input,textarea,[contenteditable=true]{-webkit-user-select:text;user-select:text;
 img,video{-webkit-user-drag:none;user-drag:none}
 ::selection{background:transparent}
 input::selection,textarea::selection{background:#b3d4fc}
+/* uploads: retry / resume */
+.uploads .hd .acts{display:flex;gap:6px;align-items:center}
+.uploads .u.bad .muted{color:var(--bad)}.uploads .u.wait .muted{color:var(--warn)}.uploads .u.ok .muted{color:var(--good)}
+.uploads .u.bad,.uploads .u.wait{cursor:pointer}
+.uploads .resume{padding:10px 14px;font-size:13px;border-top:1px solid var(--line);display:grid;gap:6px}
+.uploads .resume p{margin:0}
+.uploads .resume .plist{max-height:110px;overflow:auto;font-size:12px;margin-top:4px}
+.uploads .resume .row-btns{display:flex;gap:8px;justify-content:flex-end}

@@ -36,12 +36,12 @@ function h(tag, props, ...kids) {
 async function api(method, url, body, _retried) {
   let r;
   try { r = await fetch(apiUrl(url), { method, headers: Object.assign({ 'X-Requested-With': 'cloud' }, authHeaders(), body ? { 'Content-Type': 'application/json' } : {}), body: body ? JSON.stringify(body) : undefined }); }
-  catch { if (HOSTED && !_retried && await reconnect()) return api(method, url, body, true); throw new Error('Cannot reach Damaniya Cloud. Check your internet connection and try again.'); }
+  catch { if (HOSTED && !_retried && await reconnect()) return api(method, url, body, true); throw Object.assign(new Error('Cannot reach Damaniya Cloud. Check your internet connection and try again.'), { net: true }); }
   const j = await r.json().catch(() => ({}));
   if (j && j.token) { lsSet('dc-token', j.token); await refreshMedia(); }
   if (/^\/api\/logout(-all)?$/.test(url)) { lsDel('dc-token'); MEDIA_TK = null; }
   if (r.status === 401 && S.user && !url.includes('/login')) { lsDel('dc-token'); S.user = null; render(); }
-  if (!r.ok) throw new Error(j.error || 'Request failed');
+  if (!r.ok) throw Object.assign(new Error(j.error || 'Request failed'), { status: r.status, net: r.status >= 502 && r.status !== 507 });
   return j;
 }
 function fmtSize(n) {
@@ -194,6 +194,7 @@ async function load() {
     refreshStats();
   } catch (e) { toast(e.message); if (S.view === 'drive' && S.path) { S.path = ''; S.items = []; return nav('drive', ''); } S.items = []; }
   render();
+  if (S.user && Q.oldFor !== S.user.name) { pendLoad(); if (Q.old.length && canEdit()) uploadPanel(); }
   clearInterval(statsTimer); statsTimer = setInterval(refreshStats, 30000);
 }
 async function refreshStats() {
@@ -466,60 +467,256 @@ function setupDrop(main) {
     if (out.length) uploadFiles(out);
   };
 }
-const Q = { list: [], running: 0, panel: null };
-function uploadFiles(files) {
-  const dir = S.path;
-  for (const f of files) Q.list.push({ file: f.file, rel: f.rel, dir, state: 'wait', pct: 0, el: null });
-  uploadPanel(); pump();
+// ---------- uploads ----------
+// A dropped connection never loses the queue:
+//  - files that fail because of the network retry by themselves (sooner when the phone is back online), for as long as the app is open
+//  - big files carry on from the last 32 MB piece that arrived instead of starting again
+//  - files already on the cloud (same folder, same name, same size) are skipped, so the same lot can simply be chosen again
+//  - unfinished uploads are remembered on this device; after the app was closed it offers to pick them again and sends only the missing ones
+const Q = { list: [], running: 0, panel: null, timer: null, lock: null, old: [], oldFor: null };
+const UP_ACTIVE = ['check', 'wait', 'up', 'retry'];
+const pendKey = () => 'dc-pending-' + (S.user ? S.user.name : '');
+const pendId = (dir, rel, size) => dir + '|' + rel + '|' + size;
+function pendLoad() {
+  if (!S.user || Q.oldFor === S.user.name) return;
+  Q.oldFor = S.user.name;
+  try { const a = JSON.parse(lsGet(pendKey()) || '[]'); Q.old = Array.isArray(a) ? a.filter(p => p && typeof p.rel === 'string') : []; } catch { Q.old = []; }
+}
+let pendT = null;
+function pendSave() { clearTimeout(pendT); pendT = setTimeout(pendWrite, 300); }
+function pendWrite() {
+  if (!S.user || Q.oldFor !== S.user.name) return;
+  const now = Q.list.filter(u => UP_ACTIVE.includes(u.state) || u.state === 'fail').map(u => ({ dir: u.dir, rel: u.rel, size: u.size }));
+  const all = Q.old.concat(now).slice(-3000);
+  if (all.length) lsSet(pendKey(), JSON.stringify(all)); else lsDel(pendKey());
+}
+function setUp(u, state, text, pct) {
+  u.state = state;
+  if (!u.el) return;
+  u.el.lastChild.textContent = text;
+  u.el.classList.toggle('bad', state === 'fail');
+  u.el.classList.toggle('wait', state === 'retry');
+  u.el.classList.toggle('ok', state === 'done' || state === 'skip');
+  if (pct != null) u.el.querySelector('.bar i').style.width = pct + '%';
+}
+function prog(u, n) {
+  u.pct = u.size ? n / u.size * 100 : 100;
+  if (u.el) { u.el.querySelector('.bar i').style.width = u.pct + '%'; u.el.lastChild.textContent = `${fmtSize(n)} / ${fmtSize(u.size)}`; }
+}
+async function uploadFiles(files, resumeOnly) {
+  if (!files || !files.length) return;
+  pendLoad();
+  const byName = new Map(); for (const p of Q.old) { const k = p.rel.split('/').pop() + '|' + p.size; if (!byName.has(k)) byName.set(k, p); }
+  const busy = new Set(Q.list.filter(u => UP_ACTIVE.includes(u.state)).map(u => pendId(u.dir, u.rel, u.size)));
+  const add = []; let ignored = 0, dup = 0;
+  for (const f of files) {
+    const size = f.file.size, p = resumeOnly ? byName.get(f.rel.split('/').pop() + '|' + size) : null;
+    if (resumeOnly && !p) { ignored++; continue; }
+    const u = { file: f.file, rel: p ? p.rel : f.rel, dir: p ? p.dir : S.path, size, lm: f.file.lastModified, state: 'check', pct: 0, el: null, tries: 0, next: 0, up: null };
+    const id = pendId(u.dir, u.rel, u.size);
+    if (busy.has(id)) { dup++; continue; }
+    busy.add(id);
+    if (p) byName.delete(p.rel.split('/').pop() + '|' + size);
+    Q.old = Q.old.filter(x => pendId(x.dir, x.rel, x.size) !== id);
+    add.push(u);
+  }
+  if (!add.length) {
+    toast(dup ? 'Those files are already in the upload list.' : resumeOnly ? `None of those ${ignored} files were in the unfinished list — they are probably uploaded already.` : 'Nothing to upload.');
+    if (Q.panel) uploadPanel();
+    return;
+  }
+  Q.list.push(...add); uploadPanel(); pendSave();
+  // ask the PC which ones it already has (500 at a time per folder) and start sending the rest straight away
+  const groups = new Map(); for (const u of add) { if (!groups.has(u.dir)) groups.set(u.dir, []); groups.get(u.dir).push(u); }
+  let skipped = 0;
+  for (const [dir, us] of groups) for (let i = 0; i < us.length; i += 500) {
+    const part = us.slice(i, i + 500);
+    let have = null;
+    try { have = (await api('POST', '/api/upload/check', { dir, files: part.map(u => ({ rel: u.rel, size: u.size })) })).have; } catch { /* could not ask: just upload */ }
+    part.forEach((u, j) => { if (u.state !== 'check') return; if (have && have[j]) { setUp(u, 'skip', 'Already on the cloud ✓', 100); skipped++; } else setUp(u, 'wait', 'Waiting…'); });
+    uploadPanel(); pump();
+  }
+  pendSave();
+  if (skipped) toast(`${skipped} of these ${skipped === 1 ? 'is' : 'are'} already on the cloud — skipped.`);
+  if (resumeOnly && ignored) setTimeout(() => toast(`${ignored} chosen file${ignored === 1 ? ' was' : 's were'} not in the unfinished list (already uploaded) — skipped.`), 2500);
+  allDone();
+}
+function allDone() {
+  if (Q.list.some(x => UP_ACTIVE.includes(x.state))) return;
+  const bad = Q.list.filter(x => x.state === 'fail').length;
+  toast(bad ? `${bad} file${bad === 1 ? '' : 's'} could not be uploaded. Tap ↻ Retry to try again.` : 'Upload finished');
+  if (!PHOTOS) load();
 }
 function uploadPanel() {
-  if (!Q.panel) { Q.panel = h('div', { class: 'uploads' }, h('div', { class: 'hd' }, h('span', { id: 'uph' }, 'Uploading'), h('button', { class: 'btn small', onclick: () => { Q.panel.remove(); Q.panel = null; Q.list = Q.list.filter(x => x.state === 'wait' || x.state === 'up'); } }, '✕')), h('div', { class: 'body' })); document.body.append(Q.panel); }
+  if (!Q.panel) {
+    Q.panel = h('div', { class: 'uploads' },
+      h('div', { class: 'hd' }, h('span', { id: 'uph' }, 'Uploading'),
+        h('span', { class: 'acts' }, h('button', { class: 'btn small', id: 'upretry', style: 'display:none', onclick: retryAll }, '↻ Retry'), h('button', { class: 'btn small', 'aria-label': 'Close', onclick: closePanel }, '✕'))),
+      h('div', { class: 'resume' }), h('div', { class: 'body' }));
+    document.body.append(Q.panel);
+  }
   const body = Q.panel.querySelector('.body');
-  for (const u of Q.list) if (!u.el) { u.el = h('div', { class: 'u' }, h('div', {}, u.rel), h('div', { class: 'bar', style: 'margin-top:4px' }, h('i', { style: 'width:0' })), h('div', { class: 'muted', style: 'margin-top:2px' }, 'Waiting…')); body.append(u.el); }
-  const done = Q.list.filter(x => x.state === 'done').length;
-  document.getElementById('uph').textContent = `Uploading ${done}/${Q.list.length}`;
+  for (const u of Q.list) if (!u.el) {
+    u.el = h('div', { class: 'u', onclick: () => { if (u.state === 'fail' || u.state === 'retry') retryOne(u); } }, h('div', {}, u.rel), h('div', { class: 'bar', style: 'margin-top:4px' }, h('i', { style: 'width:' + (u.state === 'done' || u.state === 'skip' ? 100 : 0) + '%' })), h('div', { class: 'muted', style: 'margin-top:2px' }, 'Checking…'));
+    body.append(u.el);
+  }
+  const n = s => Q.list.filter(x => x.state === s).length;
+  const done = n('done') + n('skip'), bad = n('fail'), waiting = n('retry'), active = Q.list.filter(x => UP_ACTIVE.includes(x.state)).length;
+  let t = 'Unfinished uploads';
+  if (Q.list.length) t = active ? `Uploading ${done}/${Q.list.length}` + (waiting ? ` · ${waiting} waiting for internet` : '') : bad ? `${done} done · ${bad} failed` : `Uploaded ${done}/${Q.list.length}`;
+  Q.panel.querySelector('#uph').textContent = t;
+  Q.panel.querySelector('#upretry').style.display = bad || waiting ? '' : 'none';
+  renderResume();
+  wake(active > 0);
 }
-// big files go up in 32 MB pieces: works through the internet tunnel (100 MB per request limit) and retries a piece if the connection hiccups
+const MEDIA_RE = /\.(jpe?g|jfif|png|gif|webp|heic|heif|avif|bmp|tiff?|dng|mp4|m4v|mov|3gp|3g2|mkv|webm|avi|wmv|mpe?g)$/i;
+function renderResume() {
+  const box = Q.panel && Q.panel.querySelector('.resume'); if (!box) return;
+  if (!Q.old.length || !canEdit()) { box.replaceChildren(); box.style.display = 'none'; return; }
+  box.style.display = '';
+  const folders = [...new Set(Q.old.map(p => p.dir || 'My Drive'))];
+  const total = Q.old.reduce((a, p) => a + (Number(p.size) || 0), 0);
+  box.replaceChildren(
+    h('p', {}, h('b', {}, `${Q.old.length} file${Q.old.length === 1 ? '' : 's'} (${fmtSize(total)}) did not finish uploading`), ` last time — into ${folders.slice(0, 3).join(', ')}${folders.length > 3 ? '…' : ''}.`),
+    h('p', { class: 'muted' }, 'Tap “Choose files” and select them again. You can simply select the whole lot again: files that already reached the cloud are skipped, and the rest go back into the right folder.'),
+    h('details', {}, h('summary', {}, 'Show the list'), h('div', { class: 'plist' }, Q.old.slice(0, 500).map(p => h('div', {}, p.rel, h('span', { class: 'muted' }, ' · ' + fmtSize(Number(p.size) || 0)))))),
+    h('div', { class: 'row-btns' }, h('button', { class: 'btn small', onclick: forgetOld }, 'Forget them'), h('button', { class: 'btn small primary', onclick: () => pickResume(Q.old.every(p => MEDIA_RE.test(p.rel)) ? 'image/*,video/*' : '') }, 'Choose files')));
+}
+async function forgetOld() {
+  if (!(await confirmBox('Forget unfinished uploads?', `The list of ${Q.old.length} unfinished file${Q.old.length === 1 ? '' : 's'} will be cleared. Nothing on the cloud is deleted.`, 'Forget', true))) return;
+  Q.old = []; pendWrite(); uploadPanel();
+  if (!Q.list.length && Q.panel) { Q.panel.remove(); Q.panel = null; }
+}
+function pickResume(accept) {
+  const inp = h('input', { type: 'file', multiple: true, accept, style: 'position:fixed;left:-9999px;opacity:0' });
+  document.body.append(inp);
+  inp.onchange = () => { uploadFiles([...inp.files].map(f => ({ file: f, rel: f.name })), true); setTimeout(() => inp.remove(), 60000); };
+  inp.addEventListener('cancel', () => inp.remove());
+  inp.click();
+}
+async function closePanel() {
+  const left = Q.list.filter(x => x.state === 'fail' || x.state === 'retry');
+  if (left.length && !(await confirmBox('Stop these uploads?', `${left.length} file${left.length === 1 ? ' has' : 's have'} not uploaded yet. Close and forget ${left.length === 1 ? 'it' : 'them'}?`, 'Forget them', true))) return;
+  left.forEach(x => { x.state = 'gone'; });
+  Q.list = Q.list.filter(x => ['check', 'wait', 'up'].includes(x.state));
+  Q.list.forEach(x => { x.el = null; });
+  if (Q.panel) { Q.panel.remove(); Q.panel = null; }
+  pendWrite(); wake(Q.list.length > 0);
+}
+function retryOne(u) { u.tries = Math.max(u.tries, 1); u.next = 0; setUp(u, 'retry', 'Connecting…'); uploadPanel(); retryTick(true); }
+async function retryAll() {
+  Q.list.filter(x => x.state === 'fail' || x.state === 'retry').forEach(u => { u.tries = Math.max(u.tries, 1); u.next = 0; setUp(u, 'retry', 'Connecting…'); });
+  uploadPanel(); await retryTick(true);
+}
+function scheduleRetry(u, msg) {
+  u.tries++;
+  u.next = Date.now() + Math.min(60000, 3000 * 2 ** Math.min(u.tries - 1, 5));
+  setUp(u, 'retry', (msg || 'Connection lost') + ' — will retry by itself (tap to retry now)');
+  if (!Q.timer) Q.timer = setInterval(retryTick, 3000);
+}
+let ticking = false;
+async function retryTick(now) {
+  if (!Q.list.some(u => u.state === 'retry')) { clearInterval(Q.timer); Q.timer = null; return; }
+  if (ticking || navigator.onLine === false) return;
+  const due = Q.list.filter(u => u.state === 'retry' && (now === true || u.next <= Date.now()));
+  if (!due.length) return;
+  ticking = true;
+  try {
+    // the PC's internet address may have changed while the phone was offline: find it again first
+    if (HOSTED && !(await reconnect())) { due.forEach(u => { u.next = Date.now() + 15000; setUp(u, 'retry', 'Cannot reach the cloud yet — will retry by itself'); }); return; }
+    due.forEach(u => { if (u.state === 'retry') setUp(u, 'wait', 'Trying again…'); });
+    pump();
+  } finally { ticking = false; if (Q.panel) uploadPanel(); if (!Q.timer && Q.list.some(u => u.state === 'retry')) Q.timer = setInterval(retryTick, 3000); }
+}
+function kickRetries() { Q.list.forEach(u => { if (u.state === 'retry') u.next = 0; }); retryTick(); }
+addEventListener('online', kickRetries);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { kickRetries(); wake(Q.list.some(x => UP_ACTIVE.includes(x.state))); } });
+// keep the phone screen on while uploading (a sleeping phone drops the connection)
+let waking = false;
+async function wake(on) {
+  if (waking) return; waking = true;
+  try {
+    if (on && !Q.lock && 'wakeLock' in navigator && !document.hidden) { Q.lock = await navigator.wakeLock.request('screen'); Q.lock.addEventListener('release', () => { Q.lock = null; }); }
+    else if (!on && Q.lock) { const l = Q.lock; Q.lock = null; await l.release(); }
+  } catch { /* not allowed here: fine */ } finally { waking = false; }
+}
+// big files go up in 32 MB pieces: works through the internet tunnel (100 MB per request limit)
 const BIG_FILE = 64 * 1024 * 1024;
-async function uploadChunked(u, dir, name, bar, txt, fin) {
-  const sendChunk = (id, offset, blob) => new Promise((resolve, reject) => {
+const RETRY_HTTP = s => s === 0 || s === 408 || s === 429 || (s >= 500 && s !== 507);
+function xhrPut(url, blob, onProg) {
+  return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
-    x.open('PUT', apiUrl(`/api/upload/chunk?id=${id}&offset=${offset}`));
+    let last = Date.now(), stalled = false;
+    // a phone that switched networks can leave a request hanging forever: give up after 60 s without progress and retry
+    const dog = setInterval(() => { if (Date.now() - last > 60000) { stalled = true; x.abort(); } }, 5000);
+    const fail = (m, extra) => { clearInterval(dog); reject(Object.assign(new Error(m), extra)); };
+    x.open('PUT', apiUrl(url));
     x.setRequestHeader('X-Requested-With', 'cloud'); for (const [hk, hv] of Object.entries(authHeaders())) x.setRequestHeader(hk, hv);
-    x.upload.onprogress = e => { const done = offset + e.loaded; u.pct = done / u.file.size * 100; bar().style.width = u.pct + '%'; txt().textContent = `${fmtSize(done)} / ${fmtSize(u.file.size)}`; };
-    x.onload = () => x.status === 200 ? resolve() : reject(new Error((() => { try { return JSON.parse(x.responseText).error; } catch { return 'HTTP ' + x.status; } })()));
-    x.onerror = () => reject(new Error('Network error'));
+    x.upload.onprogress = e => { last = Date.now(); onProg(e.loaded); };
+    x.upload.onload = () => { last = Date.now(); };
+    x.onload = () => {
+      clearInterval(dog);
+      let j = {}; try { j = JSON.parse(x.responseText); } catch { /* not json */ }
+      if (x.status === 200) return resolve(j);
+      fail(j.error || 'Error ' + x.status, { status: x.status, net: RETRY_HTTP(x.status) });
+    };
+    x.onerror = () => fail('Network error', { net: true });
+    x.onabort = () => fail(stalled ? 'Connection stalled' : 'Cancelled', { net: true });
     x.send(blob);
   });
-  let id = null;
+}
+// after a lost connection the file may have arrived even though the answer did not: check before sending it again
+async function alreadyThere(u) {
+  if (!u.tries) return false;
+  const r = await api('POST', '/api/upload/check', { dir: u.dir, files: [{ rel: u.rel, size: u.size }] });
+  return !!(r.have && r.have[0]);
+}
+async function sendSmall(u, dir, name) {
+  if (await alreadyThere(u)) return;
+  await xhrPut(`/api/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}&mtime=${u.lm}`, u.file, n => prog(u, n));
+}
+async function sendBig(u, dir, name) {
+  if (u.up) {   // carry on where it stopped
+    try { u.up.off = (await api('GET', '/api/upload/status?id=' + u.up.id)).received; }
+    catch (e) { if (e.net) throw e; u.up = null; }
+  }
+  if (!u.up) {
+    if (await alreadyThere(u)) return;
+    const s = await api('POST', '/api/upload/start', { dir, name, size: u.size, mtime: u.lm });
+    u.up = { id: s.id, chunk: s.chunk, off: 0 };
+  }
+  const up = u.up;
   try {
-    const s = await api('POST', '/api/upload/start', { dir, name, size: u.file.size, mtime: u.file.lastModified });
-    id = s.id;
-    for (let off = 0; off < u.file.size; off += s.chunk) {
-      const blob = u.file.slice(off, Math.min(off + s.chunk, u.file.size));
-      let tries = 0;
-      for (;;) { try { await sendChunk(id, off, blob); break; } catch (e) { if (++tries >= 6) throw e; txt().textContent = `Connection problem, retrying (${tries}/5)…`; await new Promise(r => setTimeout(r, 1500 * tries)); } }
+    while (up.off < u.size) {
+      const end = Math.min(up.off + up.chunk, u.size), from = up.off;
+      const r = await xhrPut(`/api/upload/chunk?id=${up.id}&offset=${from}`, u.file.slice(from, end), n => prog(u, from + n));
+      up.off = Number.isFinite(r.received) ? r.received : end;
     }
-    await api('POST', '/api/upload/finish', { id });
-    fin(true);
-  } catch (e) { if (id) api('POST', '/api/upload/abort', { id }).catch(() => {}); fin(false, e.message); }
+    await api('POST', '/api/upload/finish', { id: up.id });
+    u.up = null;
+  } catch (e) {
+    if (e.status === 404) { u.up = null; e.net = true; }   // the PC restarted and forgot this upload: start it again
+    else if (!e.net) { api('POST', '/api/upload/abort', { id: up.id }).catch(() => {}); u.up = null; }
+    throw e;
+  }
 }
 function pump() {
   while (Q.running < 3) {
     const u = Q.list.find(x => x.state === 'wait'); if (!u) break;
     u.state = 'up'; Q.running++;
     const parts = u.rel.split('/'), name = parts.pop(), dir = [u.dir, ...parts].filter(Boolean).join('/');
-    const bar = () => u.el.querySelector('.bar i'), txt = () => u.el.lastChild;
-    const fin = (ok, msg) => { u.state = ok ? 'done' : 'fail'; Q.running--; txt().textContent = ok ? 'Done ✓' : '⚠ ' + msg; if (ok) bar().style.width = '100%'; uploadPanel(); if (!Q.list.some(x => x.state === 'wait' || x.state === 'up')) { toast('Upload finished'); load(); } pump(); };
-    if (u.file.size > BIG_FILE) { uploadChunked(u, dir, name, bar, txt, fin); continue; }
-    const xhr = new XMLHttpRequest();
-    xhr.open('PUT', apiUrl(`/api/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}&mtime=${u.file.lastModified}`));
-    xhr.setRequestHeader('X-Requested-With', 'cloud'); for (const [hk, hv] of Object.entries(authHeaders())) xhr.setRequestHeader(hk, hv);
-    xhr.upload.onprogress = e => { if (e.lengthComputable) { u.pct = e.loaded / e.total * 100; bar().style.width = u.pct + '%'; txt().textContent = `${fmtSize(e.loaded)} / ${fmtSize(e.total)}`; } };
-    xhr.onload = () => { if (xhr.status === 200) fin(true); else { let m = 'Failed'; try { m = JSON.parse(xhr.responseText).error; } catch { /* ignore */ } fin(false, m); } };
-    xhr.onerror = () => fin(false, 'Network error');
-    xhr.send(u.file);
+    (u.size > BIG_FILE ? sendBig(u, dir, name) : sendSmall(u, dir, name)).then(() => finish(u, true), e => finish(u, false, e));
   }
+}
+function finish(u, ok, e) {
+  Q.running--;
+  if (u.state !== 'gone') {
+    if (ok) setUp(u, 'done', 'Done ✓', 100);
+    else if (e && e.net && S.user) scheduleRetry(u, e.message);
+    else setUp(u, 'fail', '⚠ ' + ((e && e.message) || 'Failed') + ' — tap to try again');
+  }
+  if (Q.panel) uploadPanel();
+  pendSave(); pump(); allDone();
 }
 
 // ---------- viewer (every file type) ----------
