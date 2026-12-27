@@ -307,3 +307,4 @@ input::selection,textarea::selection{background:#b3d4fc}
 .uploads .resume p{margin:0}
 .uploads .resume .plist{max-height:110px;overflow:auto;font-size:12px;margin-top:4px}
 .uploads .resume .row-btns{display:flex;gap:8px;justify-content:flex-end}
+.uploads .pnote{padding:6px 14px;font-size:12px;border-top:1px solid var(--line)}

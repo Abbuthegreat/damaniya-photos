@@ -17,6 +17,11 @@ const apiUrl = p => API_BASE + p;
 // two apps share this engine: Damaniya Cloud (files) and Damaniya Photos (photos + videos only, screens in photos/photos.js)
 const PHOTOS = ((document.querySelector('meta[name=dc-app]') || {}).content) === 'photos';
 const APPNAME = PHOTOS ? 'Damaniya Photos' : 'Damaniya Cloud';
+// running inside the Damaniya Cloud Android app? (the app adds window.DamaniyaAndroid)
+const NATIVE = (typeof window.DamaniyaAndroid === 'object' && window.DamaniyaAndroid) || null;
+let NATIVE_INFO = {}; try { if (NATIVE) NATIVE_INFO = JSON.parse(NATIVE.info()) || {}; } catch { /* older app */ }
+const IS_ANDROID = /android/i.test(navigator.userAgent);
+const phoneDelete = () => !!(NATIVE && NATIVE_INFO.canDelete && S.user && S.user.prefs && S.user.prefs.deleteAfterUpload);
 const mediaUrl = p => { const u = API_BASE + p; return HOSTED && MEDIA_TK ? u + (u.includes('?') ? '&' : '?') + 'tk=' + MEDIA_TK : u; };
 
 // ---------- helpers ----------
@@ -545,7 +550,46 @@ function allDone() {
   if (Q.list.some(x => UP_ACTIVE.includes(x.state))) return;
   const bad = Q.list.filter(x => x.state === 'fail').length;
   toast(bad ? `${bad} file${bad === 1 ? '' : 's'} could not be uploaded. Tap ↻ Retry to try again.` : 'Upload finished');
+  nativeBusy(false, '');
   if (!PHOTOS) load();
+  phoneCleanup();
+}
+// Android app: keep uploading with the screen off (a notification shows progress)
+let busyLast = '';
+function nativeBusy(on, text) { if (!NATIVE || !NATIVE.setBusy) return; const k = on + text; if (k === busyLast) return; busyLast = k; try { NATIVE.setBusy(on, text); } catch { /* older app */ } }
+// Android app + "Delete from phone after upload" ON: delete exactly the files the cloud has confirmed
+async function phoneCleanup() {
+  if (!phoneDelete()) return;
+  const cand = Q.list.filter(u => (u.state === 'done' || u.state === 'skip') && !u.phone && u.file);
+  if (!cand.length) return;
+  cand.forEach(u => { u.phone = 'checking'; });
+  const ok = [];
+  const groups = new Map(); for (const u of cand) { if (!groups.has(u.dir)) groups.set(u.dir, []); groups.get(u.dir).push(u); }
+  for (const [dir, us] of groups) for (let i = 0; i < us.length; i += 500) {
+    const part = us.slice(i, i + 500);
+    // ask the PC once more right before deleting: same folder, same name, same size must be there
+    try { const r = await api('POST', '/api/upload/check', { dir, files: part.map(u => ({ rel: u.rel, size: u.size })) }); part.forEach((u, j) => { if (r.have && r.have[j]) ok.push(u); else u.phone = null; }); }
+    catch { part.forEach(u => { u.phone = null; }); }
+  }
+  if (!ok.length) return;
+  ok.forEach(u => { u.phone = 'asked'; });
+  try { NATIVE.deleteFiles(JSON.stringify(ok.map(u => ({ name: u.file.name, size: u.size })))); } catch { ok.forEach(u => { u.phone = null; }); }
+}
+window.dcPhoneDeleted = (n, ok) => toast(ok && n ? `Deleted ${n} uploaded file${n === 1 ? '' : 's'} from this phone ✓` : 'Nothing was deleted from this phone.');
+function phoneDeleteDialog() {
+  const on = !!(S.user.prefs && S.user.prefs.deleteAfterUpload);
+  modal('Delete from phone after upload', h('div', { style: 'display:grid;gap:8px' },
+    h('p', {}, 'When this is ON, photos and videos you upload with this app are deleted from your phone after the cloud has confirmed it has them (same name, same size).'),
+    h('p', { class: 'muted' }, 'Android asks you once per upload to allow the delete. Files that did not upload are never deleted. This setting is only for your account.'),
+    h('p', {}, 'Now: ', h('b', {}, on ? 'ON' : 'OFF'))),
+  [{ text: 'Cancel' }, { text: on ? 'Turn OFF' : 'Turn ON', cls: on ? '' : 'primary', run: async () => { try { const r = await api('POST', '/api/prefs', { deleteAfterUpload: !on }); S.user.prefs = r.prefs; toast(r.prefs.deleteAfterUpload ? 'Uploaded files will be deleted from this phone' : 'Uploaded files will stay on this phone'); render(); } catch (x) { toast(x.message); return false; } } }]);
+}
+function getAndroidApp() {
+  modal('Damaniya Cloud for Android', h('div', { style: 'display:grid;gap:8px' },
+    h('p', {}, 'The Android app is the same Damaniya Cloud, plus: uploads keep going with the screen off, and (if you want) photos and videos are deleted from your phone after they are safely uploaded.'),
+    h('p', {}, '1. Tap Download. 2. Open the downloaded file. 3. If asked, allow installing from Chrome, then tap Install (if Play Protect warns about an unknown app, choose "Install anyway").'),
+    h('a', { class: 'btn primary', href: apiUrl('/download/damaniya-cloud.apk'), download: 'damaniya-cloud.apk' }, '⬇ Download the app')),
+  [{ text: 'Close' }]);
 }
 function uploadPanel() {
   if (!Q.panel) {
@@ -568,6 +612,9 @@ function uploadPanel() {
   Q.panel.querySelector('#upretry').style.display = bad || waiting ? '' : 'none';
   renderResume();
   wake(active > 0);
+  nativeBusy(active > 0, t);
+  let note = Q.panel.querySelector('.pnote');
+  if (phoneDelete() && Q.list.length) { if (!note) { note = h('div', { class: 'pnote muted' }); Q.panel.querySelector('.hd').after(note); } note.textContent = '🗑️ Uploaded files will be deleted from this phone afterwards'; } else if (note) note.remove();
 }
 const MEDIA_RE = /\.(jpe?g|jfif|png|gif|webp|heic|heif|avif|bmp|tiff?|dng|mp4|m4v|mov|3gp|3g2|mkv|webm|avi|wmv|mpe?g)$/i;
 function renderResume() {
@@ -806,7 +853,9 @@ async function archiveView(it, stage) {
 function userMenu(e) {
   const r = e.currentTarget.getBoundingClientRect();
   popup([[`Signed in as ${S.user.name} (${S.user.role})`, () => {}], null,
-    ...(isStandalone() ? [] : [['📲 Install the Damaniya Cloud app', installApp]]),
+    ...(isStandalone() ? [] : [['📲 Install the web app', installWebApp]]),
+    ...(!NATIVE && !PHOTOS ? [['🤖 Get the Android app', getAndroidApp]] : []),
+    ...(NATIVE_INFO.canDelete && canEdit() ? [[`🗑️ Delete from phone after upload: ${S.user.prefs && S.user.prefs.deleteAfterUpload ? 'ON' : 'OFF'}`, phoneDeleteDialog]] : []),
     ['Change password', changePassword],
     [S.user.totp ? '🔐 Two-step verification: ON' : '🔐 Turn on two-step verification', twoFactorDialog],
     ['Sign out on all devices', async () => { await api('POST', '/api/logout-all'); S.user = null; location.hash = ''; render(); }],
@@ -992,7 +1041,7 @@ async function renderHistory(main) {
 
 // ---------- installable app (PWA) ----------
 let installEvent = null;
-const isStandalone = () => { try { return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true; } catch { return false; } };
+const isStandalone = () => { if (NATIVE) return true; try { return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true; } catch { return false; } };
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvent = e; });
 window.addEventListener('appinstalled', () => { installEvent = null; toast('Damaniya Cloud is installed. Open it from your home screen.'); });
 // The free internet addresses (*.trycloudflare.com) change after every restart: an app installed from one would stop working.
@@ -1001,7 +1050,17 @@ const LAUNCHER = 'https://abbuthegreat.github.io/damaniya-cloud/';
 const PHOTOS_URL = 'https://abbuthegreat.github.io/damaniya-photos/';
 const onTemporaryAddress = () => /\.trycloudflare\.com$/i.test(location.hostname);
 if (onTemporaryAddress()) document.querySelectorAll('link[rel=manifest]').forEach(l => l.remove());
+// "Install": choose the web app (any phone or computer) or the Android app (Android phones; can delete from the phone after upload)
 function installApp() {
+  if (PHOTOS || NATIVE) return installWebApp();
+  modal('Install Damaniya Cloud', h('div', { style: 'display:grid;gap:10px' },
+    h('button', { class: 'btn' + (IS_ANDROID ? '' : ' primary'), style: 'text-align:left;padding:12px', onclick: e => { e.target.closest('.modal').remove(); installWebApp(); } },
+      h('b', {}, '📲 Web app'), h('br'), h('small', { class: 'muted' }, 'Works on every phone and computer (iPhone, Android, PC). Installs from the browser.')),
+    h('button', { class: 'btn' + (IS_ANDROID ? ' primary' : ''), style: 'text-align:left;padding:12px', onclick: e => { e.target.closest('.modal').remove(); getAndroidApp(); } },
+      h('b', {}, '🤖 Android app'), h('br'), h('small', { class: 'muted' }, 'Android phones only. Keeps uploading with the screen off and can delete photos & videos from the phone after they are uploaded.'))),
+  [{ text: 'Close' }]);
+}
+function installWebApp() {
   if (onTemporaryAddress()) {
     return modal('Install from the permanent link', h('div', { style: 'display:grid;gap:8px' },
       h('p', {}, 'You are on a temporary internet address. An app installed from here would stop working the next time the address changes.'),
@@ -1127,7 +1186,9 @@ function mMoreSheet() {
   const st = S.stats, used = st ? st.total - st.free : 0;
   const rows = [];
   if (st) rows.push({ icon: '💾', label: `${fmtSize(used)} of ${fmtSize(st.total)} used`, sub: `${st.disks} disk${st.disks === 1 ? '' : 's'}` }, null);
-  if (!isStandalone()) rows.push({ icon: '📲', label: 'Install the app', on: installApp });
+  if (!isStandalone()) rows.push({ icon: '📲', label: 'Install the web app', on: installWebApp });
+  if (!NATIVE && !PHOTOS) rows.push({ icon: '🤖', label: 'Get the Android app', sub: 'Uploads with screen off, can free up phone space', on: getAndroidApp });
+  if (NATIVE_INFO.canDelete && canEdit()) rows.push({ icon: '🗑️', label: 'Delete from phone after upload', sub: S.user.prefs && S.user.prefs.deleteAfterUpload ? 'ON — uploaded photos & videos are removed from this phone' : 'OFF — everything stays on this phone', on: phoneDeleteDialog });
   rows.push({ icon: '🔑', label: 'Change password', on: changePassword }, { icon: '🔐', label: S.user.totp ? 'Two-step verification: ON' : 'Turn on two-step verification', on: twoFactorDialog });
   if (isAdminUser()) rows.push(null, { icon: '💽', label: 'Storage & Health', on: () => nav('storage') }, { icon: '🗂️', label: 'Disk History', on: () => nav('history') }, { icon: '🕵️', label: 'Activity Log', on: () => nav('activity') }, { icon: '👥', label: 'People', on: () => nav('users') });
   rows.push(null, { icon: '📵', label: 'Sign out on all devices', on: async () => { await api('POST', '/api/logout-all'); S.user = null; location.hash = ''; render(); } }, { icon: '🚪', label: 'Sign out', danger: true, on: async () => { await api('POST', '/api/logout'); S.user = null; location.hash = ''; render(); } });
