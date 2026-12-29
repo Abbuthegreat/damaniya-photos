@@ -261,11 +261,22 @@ function render() {
 const PASSKEY_SITE = !!window.PublicKeyCredential && (/\.github\.io$/i.test(location.hostname) || location.hostname === 'localhost');
 const b64uEnc = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const b64uDec = x => Uint8Array.from(atob(x.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((x.length + 3) % 4)), ch => ch.charCodeAt(0));
+const BIO_APP_MIN = '1.4';
+const verLess = (a, b) => { const x = String(a || '0').split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0); } return false; };
 function bioNative() { if (!NATIVE || !NATIVE.bioStatus) return null; try { return JSON.parse(NATIVE.bioStatus()); } catch { return null; } }
+// why fingerprint cannot be used here: old-app | none-enrolled | no-hardware | old-android | web | ''
+function bioReason() {
+  if (NATIVE) {
+    const n = bioNative();
+    if (!n || (!n.available && verLess(NATIVE_INFO.version, BIO_APP_MIN))) return 'old-app';
+    return n.available ? '' : (n.reason || 'unavailable');
+  }
+  return 'web';
+}
 let bioKindP = null;
 function bioKind() {     // 'app' | 'passkey' | null  (what this device can do)
   if (!bioKindP) bioKindP = (async () => {
-    const n = bioNative(); if (n) return n.available ? 'app' : null;
+    if (NATIVE) { const n = bioNative(); return n && n.available ? 'app' : null; }
     if (!PASSKEY_SITE) return null;
     try { return (await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()) ? 'passkey' : null; } catch { return null; }
   })();
@@ -278,6 +289,30 @@ function bioHere() {     // who has fingerprint sign-in on THIS device (or null)
 let bioWait = null;
 window.dcBio = r => { if (bioWait) { const w = bioWait; bioWait = null; w(r || {}); } };
 const nativeBio = run => new Promise(res => { bioWait = res; try { run(); } catch (e) { bioWait = null; res({ ok: false, msg: e.message }); } });
+// Android's own "add a fingerprint" screen; resolves when the person comes back to the app
+let bioBackWait = null;
+window.dcBioBack = () => { bioKindP = null; if (bioBackWait) { const w = bioBackWait; bioBackWait = null; w(); } };
+function bioAddOnPhone() { return new Promise(res => { bioBackWait = res; try { NATIVE.bioOpenSettings(); } catch { bioBackWait = null; res(); } }); }
+// add a fingerprint on the phone, then (re)connect it to this account. A new fingerprint resets the old link on most phones.
+async function bioAddAndEnable() {
+  const n0 = bioNative(), oldId = n0 && n0.id;     // this phone's current link (adding a finger usually breaks it)
+  await bioAddOnPhone();
+  if (!(await bioKind())) { toast('No fingerprint saved on the phone yet. Add one in the phone settings, then try again.'); return; }
+  try {
+    if (await bioEnable()) {
+      if (oldId) api('POST', '/api/signin-methods/remove', { kind: 'device', id: oldId }).catch(() => {});
+      toast('Fingerprint sign-in is ON for this device 👆');
+    }
+  } catch (x) { toast(x.message); }
+}
+const BIO_WHY = {
+  'old-app': () => `Your Android app is version ${NATIVE_INFO.version || 'old'}. Fingerprint needs version ${BIO_APP_MIN} or newer — update it once (nothing is lost).`,
+  'none-enrolled': () => 'No fingerprint is saved on this phone yet. Add one in the phone settings, then come back — it turns on by itself.',
+  'no-hardware': () => 'This phone has no fingerprint sensor or face unlock that apps can use.',
+  'old-android': () => 'Fingerprint sign-in needs Android 9 or newer.',
+  'unavailable': () => 'The fingerprint sensor is not available right now (it may be locked after too many tries). Try again later.',
+  'web': () => PASSKEY_SITE ? 'This browser or device has no fingerprint / face unlock that websites can use. On Android, the Damaniya Cloud app supports fingerprint.' : 'Open the app from its permanent address (the GitHub link) to use fingerprint.',
+};
 async function bioEnable() {
   const kind = await bioKind(); if (!kind) throw new Error('This device has no fingerprint / face unlock that Damaniya Cloud can use.');
   if (kind === 'app') {
@@ -328,7 +363,13 @@ async function bioSignIn() {
 }
 // after a password sign-in: offer fingerprint once per account on this device
 async function offerBio() {
-  if (!S.user || bioHere() || lsGet('dc-bio-ask-' + S.user.name) === 'no' || !(await bioKind())) return;
+  if (!S.user || bioHere() || lsGet('dc-bio-ask-' + S.user.name) === 'no') return;
+  if (!(await bioKind())) {
+    const why = bioReason();
+    if (why === 'none-enrolled') modal('Use your fingerprint next time?', h('p', {}, BIO_WHY[why]()), [{ text: 'Not now', run: () => lsSet('dc-bio-ask-' + S.user.name, 'no') }, { text: '➕ Add a fingerprint', cls: 'primary', run: bioAddAndEnable }]);
+    else if (why === 'old-app') modal('Fingerprint sign-in', h('p', {}, BIO_WHY[why]()), [{ text: 'Not now', run: () => lsSet('dc-bio-ask-' + S.user.name, 'no') }, { text: 'Update the app', cls: 'primary', run: getAndroidApp }]);
+    return;
+  }
   modal('Use your fingerprint next time?', h('div', { style: 'display:grid;gap:8px' },
     h('p', {}, 'Sign in to Damaniya Cloud with your fingerprint (or face) instead of typing your password.'),
     h('p', { class: 'muted' }, 'Your fingerprint never leaves this phone. Your password keeps working too.')),
@@ -339,7 +380,11 @@ async function fingerprintDialog() {
   const kind = await bioKind(), here = bioHere();
   const list = h('div', { style: 'display:grid;gap:6px' }, h('p', { class: 'muted' }, 'Loading…'));
   const m = modal('Fingerprint sign-in', h('div', { style: 'display:grid;gap:10px' },
-    h('p', {}, kind ? (here && here.user === S.user.name ? '👆 ON for this device.' : here ? `This device is set up for ${here.user}. Turning it on here switches it to you.` : 'OFF for this device.') : 'This device has no fingerprint / face unlock that can be used here.' + (NATIVE ? '' : (PASSKEY_SITE ? '' : ' (Open the app from its permanent address to use fingerprint.)'))),
+    h('p', {}, kind ? (here && here.user === S.user.name ? '👆 ON for this device.' : here ? `This device is set up for ${here.user}. Turning it on here switches it to you.` : 'OFF for this device.') : (BIO_WHY[bioReason()] || BIO_WHY.unavailable)()),
+    !kind && bioReason() === 'old-app' ? h('button', { class: 'btn primary', onclick: () => { m.remove(); getAndroidApp(); } }, '📲 Update the Android app') : null,
+    !kind && bioReason() === 'none-enrolled' ? h('button', { class: 'btn primary', onclick: () => { m.remove(); bioAddAndEnable(); } }, '➕ Add a fingerprint on this phone') : null,
+    kind === 'app' ? h('button', { class: 'btn', onclick: () => { m.remove(); bioAddAndEnable(); } }, '➕ Add another fingerprint on this phone') : null,
+    kind === 'app' ? h('p', { class: 'muted', style: 'font-size:13px' }, 'Fingerprints are added in Android\'s own settings — no app can read or copy them. Every finger saved on this phone can then sign in.') : null,
     kind ? h('button', { class: 'btn ' + (here && here.user === S.user.name ? '' : 'primary'), onclick: async () => {
       m.remove();
       try {
