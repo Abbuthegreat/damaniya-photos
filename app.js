@@ -254,6 +254,108 @@ function render() {
   if (S.view === 'activity') return renderActivity(main);
   renderFiles(main);
 }
+// ---------- fingerprint sign-in ----------
+// Android app: Android's fingerprint check unlocks a secret kept in the phone's secure hardware (window.DamaniyaAndroid.bio*).
+// Web app: passkeys (fingerprint / face / Windows Hello). Passkeys belong to the page's address, so they are offered only on the
+// permanent GitHub address (and localhost for tests), never on the changing temporary address.
+const PASSKEY_SITE = !!window.PublicKeyCredential && (/\.github\.io$/i.test(location.hostname) || location.hostname === 'localhost');
+const b64uEnc = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64uDec = x => Uint8Array.from(atob(x.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((x.length + 3) % 4)), ch => ch.charCodeAt(0));
+function bioNative() { if (!NATIVE || !NATIVE.bioStatus) return null; try { return JSON.parse(NATIVE.bioStatus()); } catch { return null; } }
+let bioKindP = null;
+function bioKind() {     // 'app' | 'passkey' | null  (what this device can do)
+  if (!bioKindP) bioKindP = (async () => {
+    const n = bioNative(); if (n) return n.available ? 'app' : null;
+    if (!PASSKEY_SITE) return null;
+    try { return (await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()) ? 'passkey' : null; } catch { return null; }
+  })();
+  return bioKindP;
+}
+function bioHere() {     // who has fingerprint sign-in on THIS device (or null)
+  const n = bioNative(); if (n) return n.enrolled ? { user: n.user, id: n.id, kind: 'app' } : null;
+  const u = lsGet('dc-bio-user'); return u ? { user: u, id: lsGet('dc-bio-cred'), kind: 'passkey' } : null;
+}
+let bioWait = null;
+window.dcBio = r => { if (bioWait) { const w = bioWait; bioWait = null; w(r || {}); } };
+const nativeBio = run => new Promise(res => { bioWait = res; try { run(); } catch (e) { bioWait = null; res({ ok: false, msg: e.message }); } });
+async function bioEnable() {
+  const kind = await bioKind(); if (!kind) throw new Error('This device has no fingerprint / face unlock that Damaniya Cloud can use.');
+  if (kind === 'app') {
+    const d = await api('POST', '/api/bio/device-create');
+    const r = await nativeBio(() => NATIVE.bioEnroll(S.user.name, d.id, d.secret));
+    if (!r.ok) { api('POST', '/api/signin-methods/remove', { kind: 'device', id: d.id }).catch(() => {}); if (r.msg === 'cancelled') return false; throw new Error(r.msg || 'Fingerprint was not confirmed'); }
+    return true;
+  }
+  const o = await api('POST', '/api/passkey/register-begin');
+  let cred;
+  try {
+    cred = await navigator.credentials.create({ publicKey: {
+      challenge: b64uDec(o.challenge), rp: { id: location.hostname, name: 'Damaniya Cloud' },
+      user: { id: b64uDec(o.user.id), name: o.user.name, displayName: o.user.displayName },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }, { type: 'public-key', alg: -8 }],
+      authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'required', requireResidentKey: true },
+      excludeCredentials: (o.exclude || []).map(id => ({ type: 'public-key', id: b64uDec(id) })), timeout: o.timeout, attestation: 'none' } });
+  } catch (e) { if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) return false; if (e && e.name === 'InvalidStateError') throw new Error('Fingerprint sign-in is already set up on this device.'); throw e; }
+  await api('POST', '/api/passkey/register-finish', { cid: o.cid, id: cred.id, clientDataJSON: b64uEnc(cred.response.clientDataJSON), attestationObject: b64uEnc(cred.response.attestationObject) });
+  lsSet('dc-bio-user', S.user.name); lsSet('dc-bio-cred', cred.id);
+  return true;
+}
+async function bioDisableHere() {
+  const here = bioHere(); if (!here) return;
+  if (here.id) await api('POST', '/api/signin-methods/remove', { kind: here.kind === 'app' ? 'device' : 'passkey', id: here.id }).catch(() => {});
+  if (here.kind === 'app') { try { NATIVE.bioClear(); } catch { /* ignore */ } } else { lsDel('dc-bio-user'); lsDel('dc-bio-cred'); }
+}
+// returns true when signed in
+async function bioSignIn() {
+  const here = bioHere(), kind = await bioKind();
+  if (kind === 'app') {
+    const r = await nativeBio(() => NATIVE.bioLogin());
+    if (!r.ok) { if (r.msg === 'cancelled') return false; throw new Error(r.msg || 'Fingerprint not recognised'); }
+    try { await api('POST', '/api/login/device', { id: r.id, secret: r.secret }); }
+    catch (e) { if (e.status === 401 && /turned off/.test(e.message)) { try { NATIVE.bioClear(); } catch { /* ignore */ } } throw e; }
+    return true;
+  }
+  const o = await api('POST', '/api/passkey/login-begin');
+  let a;
+  try {
+    a = await navigator.credentials.get({ publicKey: { challenge: b64uDec(o.challenge), rpId: location.hostname, userVerification: 'required', timeout: o.timeout,
+      allowCredentials: here && here.id ? [{ type: 'public-key', id: b64uDec(here.id) }] : [] } });
+  } catch (e) { if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) return false; throw e; }
+  try {
+    await api('POST', '/api/passkey/login-finish', { cid: o.cid, id: a.id, clientDataJSON: b64uEnc(a.response.clientDataJSON), authenticatorData: b64uEnc(a.response.authenticatorData), signature: b64uEnc(a.response.signature), userHandle: a.response.userHandle ? b64uEnc(a.response.userHandle) : null });
+  } catch (e) { if (e.status === 401 && /not set up/.test(e.message)) { lsDel('dc-bio-user'); lsDel('dc-bio-cred'); } throw e; }
+  return true;
+}
+// after a password sign-in: offer fingerprint once per account on this device
+async function offerBio() {
+  if (!S.user || bioHere() || lsGet('dc-bio-ask-' + S.user.name) === 'no' || !(await bioKind())) return;
+  modal('Use your fingerprint next time?', h('div', { style: 'display:grid;gap:8px' },
+    h('p', {}, 'Sign in to Damaniya Cloud with your fingerprint (or face) instead of typing your password.'),
+    h('p', { class: 'muted' }, 'Your fingerprint never leaves this phone. Your password keeps working too.')),
+  [{ text: 'Not now', run: () => { lsSet('dc-bio-ask-' + S.user.name, 'no'); } },
+   { text: 'Turn on', cls: 'primary', run: async () => { try { if (await bioEnable()) toast('Fingerprint sign-in is ON for this device 👆'); } catch (x) { toast(x.message); } } }]);
+}
+async function fingerprintDialog() {
+  const kind = await bioKind(), here = bioHere();
+  const list = h('div', { style: 'display:grid;gap:6px' }, h('p', { class: 'muted' }, 'Loading…'));
+  const m = modal('Fingerprint sign-in', h('div', { style: 'display:grid;gap:10px' },
+    h('p', {}, kind ? (here && here.user === S.user.name ? '👆 ON for this device.' : here ? `This device is set up for ${here.user}. Turning it on here switches it to you.` : 'OFF for this device.') : 'This device has no fingerprint / face unlock that can be used here.' + (NATIVE ? '' : (PASSKEY_SITE ? '' : ' (Open the app from its permanent address to use fingerprint.)'))),
+    kind ? h('button', { class: 'btn ' + (here && here.user === S.user.name ? '' : 'primary'), onclick: async () => {
+      m.remove();
+      try {
+        if (here && here.user === S.user.name) { await bioDisableHere(); toast('Fingerprint sign-in is OFF for this device'); }
+        else { if (here) await bioDisableHere(); if (await bioEnable()) toast('Fingerprint sign-in is ON for this device 👆'); }
+      } catch (x) { toast(x.message); }
+    } }, here && here.user === S.user.name ? 'Turn OFF for this device' : 'Turn ON for this device') : null,
+    h('h3', { class: 'sec' }, 'Your fingerprint devices'), list), [{ text: 'Close' }]);
+  try {
+    const r = await api('GET', '/api/signin-methods');
+    const rows = [...r.devices.map(d => Object.assign({ kind: 'device', label: '📱 ' + d.name + ' · app' }, d)), ...r.passkeys.map(p => Object.assign({ kind: 'passkey', label: '🔑 ' + p.name + ' · passkey' }, p))];
+    list.replaceChildren(...(rows.length ? rows.map(x => h('div', { class: 'biorow' }, h('span', {}, x.label, h('br'), h('small', { class: 'muted' }, 'added ' + fmtDate(x.created) + (x.lastUsed ? ' · last used ' + fmtDT(x.lastUsed) : ''))),
+      h('button', { class: 'btn small danger', onclick: async e => { await api('POST', '/api/signin-methods/remove', { kind: x.kind, id: x.id }); if (here && here.id === x.id) { if (here.kind === 'app') { try { NATIVE.bioClear(); } catch { /* ignore */ } } else { lsDel('dc-bio-user'); lsDel('dc-bio-cred'); } } e.target.closest('.biorow').remove(); toast('Removed'); } }, 'Remove'))) : [h('p', { class: 'muted' }, 'None yet.')]));
+  } catch (x) { list.replaceChildren(h('p', { class: 'err' }, x.message)); }
+}
+let bioAutoDone = false;
 function renderLogin(needCode) {
   const u = h('input', { type: 'text', placeholder: 'Username', autocomplete: 'username' });
   const p = h('input', { type: 'password', placeholder: S.needsSetup ? 'Choose a strong password (10+ characters)' : 'Password', autocomplete: S.needsSetup ? 'new-password' : 'current-password' });
@@ -278,13 +380,26 @@ function renderLogin(needCode) {
       const r = await api('POST', S.needsSetup ? '/api/setup' : '/api/login', { username: u.value.trim(), password: p.value, code: c.value });
       if (r.need2fa) { c.classList.remove('hidden'); c.focus(); err.textContent = 'Enter the code from your authenticator app.'; return; }
       S.needsSetup = false; applySession(await api('GET', '/api/session')); await go(location.hash);
+      offerBio();
     } catch (e) { if (e.data && e.data.lockedUntil) showLock(e.data.lockedUntil); else err.textContent = (e.data && e.data.locked === 'permanent' ? '🔒 ' : '') + e.message; }
   };
+  const bioBox = h('div', { class: 'biobox' });
+  const bioGo = async () => {
+    clearInterval(lockT); err.textContent = '';
+    try { if (await bioSignIn()) { applySession(await api('GET', '/api/session')); await go(location.hash); } }
+    catch (e) { if (e.data && e.data.lockedUntil) showLock(e.data.lockedUntil); else err.textContent = (e.data && e.data.locked === 'permanent' ? '🔒 ' : '') + e.message; }
+  };
+  if (!S.needsSetup) bioKind().then(k => {
+    const here = bioHere();
+    if (!k || !here || !bioBox.isConnected) return;
+    bioBox.replaceChildren(h('div', { class: 'or' }, 'or'), h('button', { class: 'btn biobtn', onclick: bioGo }, '👆 Sign in with fingerprint' + (here.user ? ' as ' + here.user : '')));
+    if (k === 'app' && !bioAutoDone) { bioAutoDone = true; setTimeout(bioGo, 350); }   // the app asks for the fingerprint straight away
+  });
   for (const i of [u, p, c]) i.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
   $app.replaceChildren(h('div', { class: 'center' }, h('div', { class: 'card login' },
     h('img', { class: 'logo', src: 'favicon.svg', alt: '' }), h('h1', {}, APPNAME), h('h2', { style: 'margin:0;font-size:16px;font-weight:500' }, S.needsSetup ? 'Create your admin account' : 'Sign in'),
     S.needsSetup ? h('div', { class: S.setupBlocked ? 'err' : 'muted' }, S.setupBlocked ? 'First-time setup is only allowed on the PC itself or your home Wi-Fi, not over the internet.' : 'First-time setup. This account will be the owner.') : null,
-    u, p, c, err, h('button', { class: 'btn primary', onclick: submit }, S.needsSetup ? 'Create account' : 'Sign in'),
+    u, p, c, err, h('button', { class: 'btn primary', onclick: submit }, S.needsSetup ? 'Create account' : 'Sign in'), bioBox,
     isStandalone() ? null : h('button', { class: 'btn small', style: 'justify-self:center', onclick: installApp }, '📲 Install the app on this device'))));
   u.focus();
 }
@@ -912,6 +1027,7 @@ function userMenu(e) {
     ...(NATIVE_INFO.canDelete && canEdit() ? [[`🗑️ Delete from phone after upload: ${S.user.prefs && S.user.prefs.deleteAfterUpload ? 'ON' : 'OFF'}`, phoneDeleteDialog]] : []),
     ['Change password', changePassword],
     [S.user.totp ? '🔐 Two-step verification: ON' : '🔐 Turn on two-step verification', twoFactorDialog],
+    ['👆 Fingerprint sign-in', fingerprintDialog],
     ['Sign out on all devices', async () => { await api('POST', '/api/logout-all'); S.user = null; location.hash = ''; render(); }],
     ['Sign out', async () => { await api('POST', '/api/logout'); S.user = null; location.hash = ''; render(); }]], Math.max(8, r.right - 250), r.bottom + 4);
 }
@@ -940,8 +1056,9 @@ async function renderUsers(main) {
   main.append(h('div', { class: 'toolbar' }, h('div', { class: 'crumbs' }, h('button', {}, 'People')), h('div', { style: 'flex:1' }), h('button', { class: 'btn primary small', onclick: addUser }, '＋ Add person')));
   main.append(h('div', { class: 'banner info' }, h('b', {}, 'Roles: '), 'Admin = everything incl. disks & permanent delete · Editor = view, upload, rename, move, delete to trash · Viewer = view and download only.'));
   const { users } = await api('GET', '/api/users');
-  main.append(h('div', { class: 'tablewrap' }, h('table', { class: 'list' }, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Role'), h('th', {}, 'Sign-in'), h('th', {}, 'Two-step'), h('th', {})),
+  main.append(h('div', { class: 'tablewrap' }, h('table', { class: 'list' }, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Role'), h('th', {}, 'Sign-in'), h('th', {}, 'Two-step'), h('th', {}, 'Fingerprint'), h('th', {})),
     users.map(u => h('tr', {}, h('td', {}, u.name), h('td', {}, u.role), h('td', {}, lockCell(u)), h('td', {}, u.totp ? '🔐 On' : h('span', { class: 'muted' }, 'Off'), u.totp && u.name !== S.user.name ? h('button', { class: 'btn small', style: 'margin-left:8px', onclick: async () => { if (await confirmBox('Reset two-step for ' + u.name + '?', 'They will sign in with the password only until they turn it on again (use this if they lost their phone).', 'Reset', true)) { await api('POST', '/api/users/reset2fa', { username: u.name }); render(); } } }, 'Reset') : null),
+      h('td', {}, u.fingerprints ? ['👆 ' + u.fingerprints, h('button', { class: 'btn small', style: 'margin-left:8px', onclick: async () => { if (await confirmBox('Remove fingerprint sign-in for ' + u.name + '?', 'All their fingerprint devices are removed (use this if a phone was lost). They sign in with the password and can turn fingerprint on again.', 'Remove', true)) { await api('POST', '/api/users/reset-fingerprint', { username: u.name }); toast('Removed'); render(); } } }, 'Reset')] : h('span', { class: 'muted' }, 'Off')),
       h('td', {}, u.name === S.user.name ? h('span', { class: 'muted' }, 'you') : h('button', { class: 'btn danger small', onclick: async () => { if (await confirmBox('Remove ' + u.name + '?', 'They will no longer be able to sign in.', 'Remove', true)) { await api('DELETE', '/api/users', { username: u.name }); render(); } } }, 'Remove')))))));
 }
 // sign-in status in People: locked accounts get an Unlock button (admin locks show the time left)
@@ -1256,7 +1373,7 @@ function mMoreSheet() {
   if (!isStandalone()) rows.push({ icon: '📲', label: 'Install the web app', on: installWebApp });
   if (!NATIVE && !PHOTOS) rows.push({ icon: '🤖', label: 'Get the Android app', sub: 'Uploads with screen off, can free up phone space', on: getAndroidApp });
   if (NATIVE_INFO.canDelete && canEdit()) rows.push({ icon: '🗑️', label: 'Delete from phone after upload', sub: S.user.prefs && S.user.prefs.deleteAfterUpload ? 'ON — uploaded photos & videos are removed from this phone' : 'OFF — everything stays on this phone', on: phoneDeleteDialog });
-  rows.push({ icon: '🔑', label: 'Change password', on: changePassword }, { icon: '🔐', label: S.user.totp ? 'Two-step verification: ON' : 'Turn on two-step verification', on: twoFactorDialog });
+  rows.push({ icon: '🔑', label: 'Change password', on: changePassword }, { icon: '🔐', label: S.user.totp ? 'Two-step verification: ON' : 'Turn on two-step verification', on: twoFactorDialog }, { icon: '👆', label: 'Fingerprint sign-in', sub: bioHere() && bioHere().user === S.user.name ? 'ON for this device' : 'Sign in without typing your password', on: fingerprintDialog });
   if (isAdminUser()) rows.push(null, { icon: '💽', label: 'Storage & Health', on: () => nav('storage') }, { icon: '🗂️', label: 'Disk History', on: () => nav('history') }, { icon: '🕵️', label: 'Activity Log', on: () => nav('activity') }, { icon: '👥', label: 'People', on: () => nav('users') });
   rows.push(null, { icon: '📵', label: 'Sign out on all devices', on: async () => { await api('POST', '/api/logout-all'); S.user = null; location.hash = ''; render(); } }, { icon: '🚪', label: 'Sign out', danger: true, on: async () => { await api('POST', '/api/logout'); S.user = null; location.hash = ''; render(); } });
   sheet(`${S.user.name} · ${S.user.role}`, rows);
