@@ -46,7 +46,7 @@ async function api(method, url, body, _retried) {
   if (j && j.token) { lsSet('dc-token', j.token); await refreshMedia(); }
   if (/^\/api\/logout(-all)?$/.test(url)) { lsDel('dc-token'); MEDIA_TK = null; }
   if (r.status === 401 && S.user && !url.includes('/login')) { lsDel('dc-token'); S.user = null; render(); }
-  if (!r.ok) throw Object.assign(new Error(j.error || 'Request failed'), { status: r.status, net: r.status >= 502 && r.status !== 507 });
+  if (!r.ok) throw Object.assign(new Error(j.error || 'Request failed'), { status: r.status, net: r.status >= 502 && r.status !== 507, data: j });
   return j;
 }
 function fmtSize(n) {
@@ -204,7 +204,7 @@ async function load() {
   clearInterval(statsTimer); statsTimer = setInterval(refreshStats, 30000);
 }
 async function refreshStats() {
-  try { const x = await api('GET', '/api/stats'); S.stats = x; S.alerts = x.alerts || []; const q = document.getElementById('quota'); if (q) q.replaceWith(quotaEl()); const a = document.getElementById('alerts'); if (a) a.replaceWith(alertsEl()); } catch { /* ignore */ }
+  try { const x = await api('GET', '/api/stats'); S.stats = x; S.alerts = x.alerts || []; S.locks = x.locks || []; const q = document.getElementById('quota'); if (q) q.replaceWith(quotaEl()); const a = document.getElementById('alerts'); if (a) a.replaceWith(alertsEl()); } catch { /* ignore */ }
 }
 
 // ---------- shared pieces ----------
@@ -216,6 +216,11 @@ function quotaEl() {
 }
 function alertsEl() {
   const box = h('div', { id: 'alerts' });
+  if (isAdminUser()) for (const l of (S.locks || [])) {
+    box.append(h('div', { class: 'banner', role: 'alert' },
+      `🔒 ${l.name}'s account (${l.role}) is locked after too many wrong passwords`, l.lock.permanent ? ' — it stays locked until you unlock it.' : ` — unlocks by itself at ${new Date(l.lock.until).toLocaleTimeString()}.`,
+      h('button', { class: 'btn small', style: 'margin-left:10px', onclick: () => nav('users') }, 'Open People')));
+  }
   for (const a of S.alerts) {
     box.append(h('div', { class: 'banner ' + (a.level === 'bad' ? '' : 'warn'), role: 'alert' },
       a.missing ? `⚠ Disk ${a.id} is NOT detected! ` : a.level === 'bad' ? `⚠ ${a.id} is in BAD health. ` : `⚠ ${a.id} needs attention. `, a.reasons.join(' · '),
@@ -254,13 +259,26 @@ function renderLogin(needCode) {
   const p = h('input', { type: 'password', placeholder: S.needsSetup ? 'Choose a strong password (10+ characters)' : 'Password', autocomplete: S.needsSetup ? 'new-password' : 'current-password' });
   const c = h('input', { type: 'text', inputMode: 'numeric', placeholder: '6-digit verification code', autocomplete: 'one-time-code', class: 'hidden', maxLength: 7 });
   const err = h('div', { class: 'err' });
+  let lockT = null;
+  const showLock = until => {
+    clearInterval(lockT);
+    const tick = () => {
+      if (!err.isConnected) return clearInterval(lockT);
+      const ms = until - Date.now();
+      if (ms <= 0) { clearInterval(lockT); err.textContent = 'You can try again now.'; return; }
+      const sec = Math.ceil(ms / 1000);
+      err.textContent = `🔒 Too many wrong passwords. This admin account is locked — try again in ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}. Each further wrong try doubles the wait.`;
+    };
+    tick(); lockT = setInterval(tick, 1000);
+  };
   const submit = async () => {
+    clearInterval(lockT);
     err.textContent = '';
     try {
       const r = await api('POST', S.needsSetup ? '/api/setup' : '/api/login', { username: u.value.trim(), password: p.value, code: c.value });
       if (r.need2fa) { c.classList.remove('hidden'); c.focus(); err.textContent = 'Enter the code from your authenticator app.'; return; }
       S.needsSetup = false; applySession(await api('GET', '/api/session')); await go(location.hash);
-    } catch (e) { err.textContent = e.message; }
+    } catch (e) { if (e.data && e.data.lockedUntil) showLock(e.data.lockedUntil); else err.textContent = (e.data && e.data.locked === 'permanent' ? '🔒 ' : '') + e.message; }
   };
   for (const i of [u, p, c]) i.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
   $app.replaceChildren(h('div', { class: 'center' }, h('div', { class: 'card login' },
@@ -922,9 +940,22 @@ async function renderUsers(main) {
   main.append(h('div', { class: 'toolbar' }, h('div', { class: 'crumbs' }, h('button', {}, 'People')), h('div', { style: 'flex:1' }), h('button', { class: 'btn primary small', onclick: addUser }, '＋ Add person')));
   main.append(h('div', { class: 'banner info' }, h('b', {}, 'Roles: '), 'Admin = everything incl. disks & permanent delete · Editor = view, upload, rename, move, delete to trash · Viewer = view and download only.'));
   const { users } = await api('GET', '/api/users');
-  main.append(h('div', { class: 'tablewrap' }, h('table', { class: 'list' }, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Role'), h('th', {}, 'Two-step'), h('th', {})),
-    users.map(u => h('tr', {}, h('td', {}, u.name), h('td', {}, u.role), h('td', {}, u.totp ? '🔐 On' : h('span', { class: 'muted' }, 'Off'), u.totp && u.name !== S.user.name ? h('button', { class: 'btn small', style: 'margin-left:8px', onclick: async () => { if (await confirmBox('Reset two-step for ' + u.name + '?', 'They will sign in with the password only until they turn it on again (use this if they lost their phone).', 'Reset', true)) { await api('POST', '/api/users/reset2fa', { username: u.name }); render(); } } }, 'Reset') : null),
+  main.append(h('div', { class: 'tablewrap' }, h('table', { class: 'list' }, h('tr', {}, h('th', {}, 'Name'), h('th', {}, 'Role'), h('th', {}, 'Sign-in'), h('th', {}, 'Two-step'), h('th', {})),
+    users.map(u => h('tr', {}, h('td', {}, u.name), h('td', {}, u.role), h('td', {}, lockCell(u)), h('td', {}, u.totp ? '🔐 On' : h('span', { class: 'muted' }, 'Off'), u.totp && u.name !== S.user.name ? h('button', { class: 'btn small', style: 'margin-left:8px', onclick: async () => { if (await confirmBox('Reset two-step for ' + u.name + '?', 'They will sign in with the password only until they turn it on again (use this if they lost their phone).', 'Reset', true)) { await api('POST', '/api/users/reset2fa', { username: u.name }); render(); } } }, 'Reset') : null),
       h('td', {}, u.name === S.user.name ? h('span', { class: 'muted' }, 'you') : h('button', { class: 'btn danger small', onclick: async () => { if (await confirmBox('Remove ' + u.name + '?', 'They will no longer be able to sign in.', 'Remove', true)) { await api('DELETE', '/api/users', { username: u.name }); render(); } } }, 'Remove')))))));
+}
+// sign-in status in People: locked accounts get an Unlock button (admin locks show the time left)
+function lockCell(u) {
+  if (!u.lock) return h('span', { class: 'muted' }, u.fails ? `OK (${u.fails} wrong tr${u.fails === 1 ? 'y' : 'ies'})` : 'OK');
+  const txt = h('span', { class: 'lockbadge' }, '🔒 Locked');
+  if (!u.lock.permanent) {
+    const tick = () => { if (!txt.isConnected) return clearInterval(t); const ms = u.lock.until - Date.now(); if (ms <= 0) { clearInterval(t); txt.textContent = 'Unlocked'; return; } const sec = Math.ceil(ms / 1000); txt.textContent = `🔒 Locked · ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')} left`; };
+    const t = setInterval(tick, 1000); setTimeout(tick, 0);
+  }
+  return h('span', { class: 'lockcell' }, txt, h('button', { class: 'btn small primary', onclick: async () => {
+    if (!(await confirmBox('Unlock ' + u.name + '?', 'They can sign in again with their password. Make sure it was really them who mistyped (the wrong tries came from ' + (u.lock.ip || 'an unknown address') + ').', 'Unlock'))) return;
+    try { await api('POST', '/api/users/unlock', { username: u.name }); toast(u.name + ' is unlocked'); refreshStats(); render(); } catch (x) { toast(x.message); }
+  } }, 'Unlock'));
 }
 function addUser() {
   const u = h('input', { type: 'text', placeholder: 'Username' }), p = h('input', { type: 'password', placeholder: 'Password (10+ characters)' });

@@ -314,3 +314,5 @@ input::selection,textarea::selection{background:#b3d4fc}
 .m-srow .lb{display:flex;flex-direction:column;gap:2px;overflow-wrap:normal;word-break:normal}
 .m-srow .lb-t{line-height:1.25}
 .m-srow .lb-s{font-size:13px;line-height:1.3}
+.lockcell{display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center}
+.lockbadge{color:var(--bad);font-weight:600;white-space:nowrap}
