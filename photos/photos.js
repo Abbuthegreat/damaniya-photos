@@ -22,6 +22,7 @@
     heart: '<path d="M12 20s-7.5-4.6-9.2-9.3A5 5 0 0 1 12 7.2a5 5 0 0 1 9.2 3.5C19.5 15.4 12 20 12 20z"/>',
     share: '<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.8l7.6-3.6M8.2 13.2l7.6 3.6"/>',
     logout: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H4"/>',
+    upload: '<path d="M12 20V9M7 14l5-5 5 5M5 4h14"/>',
     download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>', info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
     more: '<circle cx="12" cy="5" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="19" r="1.3" fill="currentColor"/>',
     plus: '<path d="M12 5v14M5 12h14"/>', check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>', play: '<path d="M8 5l11 7-11 7z" fill="currentColor"/>',
@@ -345,6 +346,7 @@
     return { tab: 'photos', id: b || '', filter: ['videos', 'favourites', 'recent', 'photos'].includes(b) ? b : 'all' };
   }
   async function route(hash) {
+    if (S.user) setTimeout(photosStartup, 1500);
     closeViewer(true);
     document.querySelectorAll('.modal,.psheet-bg').forEach(e => e.remove());
     const r = parse(hash); if (r.kind === 'person') r.tab = 'people';
@@ -463,16 +465,16 @@
     const list = a.items.map(f => G.byId.get(f)).filter(Boolean).sort((x, y) => y.t - x.t);
     const mine = a.owner === S.user.name || S.user.role === 'admin';
     const menu = () => sheet(a.name, [
-      canChange(a) ? { label: 'Add photos', icon: 'plus', run: () => addPhotosTo(a) } : null,
+      canChange(a) ? { label: 'Add photos', icon: 'plus', run: () => addPhotosMenu(a) } : null,
       list.length ? { label: 'Slideshow', icon: 'slideshow', run: () => openViewer(list, 0, { type: 'album', id }, { slideshow: true }) } : null,
       list.length ? { label: 'Download all', icon: 'download', run: () => downloadItems(list) } : null,
       mine ? { label: 'Rename', icon: 'edit', run: async () => { const n = await ask('Rename album', 'Album name', a.name, 'Save'); if (n && n.trim()) { await api('POST', '/api/p/albums/update', { id, name: n.trim() }); await loadSide(); renderView(true); } } } : null,
       mine ? { label: a.open ? 'Everyone can add photos: ON' : 'Let everyone add photos', sub: a.open ? 'Tap to allow only you' : 'Good for a family event', icon: 'people', run: async () => { await api('POST', '/api/p/albums/update', { id, open: !a.open }); await loadSide(); renderView(true); } } : null,
       mine ? { label: 'Delete album', sub: 'The photos themselves are kept', icon: 'trash', danger: true, run: async () => { if (await confirmBox('Delete "' + a.name + '"?', 'Only the album is deleted. The photos and videos stay in Damaniya Cloud and in Photos.', 'Delete album', true)) { await api('POST', '/api/p/albums/delete', { id }); await loadSide(); location.hash = '#albums'; } } } : null,
     ].filter(Boolean));
-    topBar({ back: true, backTo: 'albums', title: a.name, sub: countLine(list) + ' · by ' + a.owner + (a.open ? ' · everyone can add' : ''), actions: [canChange(a) ? h('button', { class: 'pib', title: 'Add photos', onclick: () => addPhotosTo(a) }, ic('plus')) : null, h('button', { class: 'pib', title: 'More', onclick: menu }, ic('more'))] });
+    topBar({ back: true, backTo: 'albums', title: a.name, sub: countLine(list) + ' · by ' + a.owner + (a.open ? ' · everyone can add' : ''), actions: [canChange(a) ? h('button', { class: 'pib', title: 'Add photos', onclick: () => addPhotosMenu(a) }, ic('plus')) : null, h('button', { class: 'pib', title: 'More', onclick: menu }, ic('more'))] });
     mainSet(h('div', { class: 'phero' }, albumCover(a, 'phero-c'), h('div', {}, h('h2', {}, a.name), h('p', {}, countLine(list)), h('p', { class: 'muted' }, 'Made by ' + a.owner + (a.open ? ' · everyone can add photos' : '')),
-      h('div', { class: 'phero-b' }, canChange(a) ? h('button', { class: 'btn primary small', onclick: () => addPhotosTo(a) }, ic('plus'), 'Add photos') : null, list.length ? h('button', { class: 'btn small', onclick: () => openViewer(list, 0, { type: 'album', id }, { slideshow: true }) }, ic('slideshow'), 'Slideshow') : null))));
+      h('div', { class: 'phero-b' }, canChange(a) ? h('button', { class: 'btn primary small', onclick: () => addPhotosMenu(a) }, ic('plus'), 'Add photos') : null, list.length ? h('button', { class: 'btn small', onclick: () => openViewer(list, 0, { type: 'album', id }, { slideshow: true }) }, ic('slideshow'), 'Slideshow') : null))));
     if (!list.length) { mainAdd(emptyBox('photos', 'This album is empty', canChange(a) ? 'Tap "Add photos" to choose some.' : '')); return; }
     mountGrid(list, { ctx: { type: 'album', id } });
   }
@@ -495,6 +497,69 @@
     document.body.classList.add('picking');
     const obs = new MutationObserver(() => { if (!ov.isConnected) { document.body.classList.remove('picking'); obs.disconnect(); } }); obs.observe(document.body, { childList: true });
   }
+
+  // ---------------------------------------------------------------- upload from the phone straight into an album
+  function addPhotosMenu(a) {
+    if (!canEdit()) return addPhotosTo(a);   // viewers can only add photos that are already in Damaniya
+    sheet('Add to "' + a.name + '"', [
+      { label: 'From your phone', sub: 'Upload new photos & videos into this album', icon: 'upload', run: () => pickFromPhone(a.id) },
+      { label: 'From Damaniya Photos', sub: 'Photos that are already uploaded', icon: 'photos', run: () => addPhotosTo(a) }]);
+  }
+  const UP_JOBS = [];   // { album, files:Set<File> }
+  async function uploadFolder() {
+    let fav = { top: [] }; try { fav = await api('GET', '/api/upload/folders'); } catch { /* no history */ }
+    return fav.top && fav.top.length ? fav.top[0].dir : S.user.name;   // where this person usually uploads; else a folder with their name
+  }
+  function pickFromPhone(albumId, shared) {
+    const inp = h('input', { type: 'file', multiple: true, accept: shared ? 'dc-shared/*' : 'image/*,video/*', style: 'position:fixed;left:-9999px;opacity:0' });
+    document.body.append(inp);
+    inp.onchange = () => { const files = [...inp.files]; setTimeout(() => inp.remove(), 60000); if (files.length) uploadInto(albumId, files); };
+    inp.addEventListener('cancel', () => inp.remove());
+    inp.click();
+  }
+  async function uploadInto(albumId, files) {
+    const dir = await uploadFolder();
+    if (albumId) UP_JOBS.push({ album: albumId, files: new Set(files) });
+    const a = G.albums.find(x => x.id === albumId);
+    toast('Uploading ' + plural(files.length, 'item', 'items') + (a ? ' into "' + a.name + '"' : '') + ' · saved in Damaniya Cloud › ' + (dir || 'My Drive'));
+    const keep = S.path; S.path = dir; try { await uploadFiles(files.map(f => ({ file: f, rel: f.name }))); } finally { S.path = keep; }
+  }
+  // app.js calls this when the uploads have finished: put the new files into their album
+  window.dcUploadDone = async list => {
+    const changed = [];
+    for (const job of UP_JOBS.splice(0)) {
+      const ups = list.filter(u => job.files.has(u.file) && (u.state === 'done' || u.state === 'skip'));
+      if (!ups.length) continue;
+      const files = ups.map(u => { const i = u.rel.lastIndexOf('/'); return { dir: [u.dir, i > 0 ? u.rel.slice(0, i) : ''].filter(Boolean).join('/'), name: u.rel.slice(i + 1), size: u.size }; });
+      try {
+        const r = await api('POST', '/api/p/albums/add-uploads', { id: job.album, files });
+        const a = G.albums.find(x => x.id === job.album);
+        toast('Added ' + plural(r.added, 'item', 'items') + ' to "' + (a ? a.name : 'album') + '"' + (r.missing.length ? ' · ' + r.missing.length + ' will appear shortly' : ''));
+        changed.push(job.album);
+      } catch (e) { toast(e.message); }
+    }
+    try { await loadLibrary(); await loadSide(); if (!V && !document.querySelector('.ppick,.psheet-bg,.modal')) renderView(true); } catch { /* later */ }
+  };
+  // photos shared to Damaniya Photos from the phone's Gallery: choose the album, upload, then (optionally) delete from the phone
+  let shareBusy = false;
+  async function checkPhoneShare() {
+    if (!NATIVE || !NATIVE.sharedCount || !S.user || shareBusy) return;
+    let n = 0; try { n = NATIVE.sharedCount(); } catch { /* older app */ }
+    if (!n) return;
+    const drop = () => { shareBusy = false; try { NATIVE.clearShared(); } catch { /* ignore */ } };
+    if (!canEdit()) { toast('Your account can only view, so photos cannot be uploaded. Ask an admin.'); drop(); return; }
+    shareBusy = true;
+    if (!G.albums) await loadSide();
+    const go = id => { shareBusy = false; pickFromPhone(id, true); };
+    const list = G.albums.filter(a => canChange(a));
+    sheet('Upload ' + plural(n, 'item', 'items') + ' to…', [
+      { label: 'New album', icon: 'plus', run: async () => { const name = await ask('New album', 'Album name', '', 'Create'); if (!name || !name.trim()) return drop(); const r = await api('POST', '/api/p/albums/create', { name: name.trim() }); await loadSide(); go(r.id); } },
+      ...list.map(a => ({ label: a.name, sub: plural(a.items.length, 'item', 'items') + (a.owner !== S.user.name ? ' · ' + a.owner : ''), img: a.cover, run: () => go(a.id) })),
+      { label: 'No album, just upload', sub: 'They appear under Photos', icon: 'upload', run: () => go(null) }], drop);
+  }
+  window.dcShared = () => checkPhoneShare();
+  let startedFor = '';
+  function photosStartup() { if (!S.user || startedFor === S.user.name) return; startedFor = S.user.name; checkAppUpdate(); setTimeout(checkPhoneShare, 1200); }
 
   // ---------------------------------------------------------------- People (faces)
   function learnNote(what) {
@@ -879,7 +944,8 @@
   // ---------------------------------------------------------------- hook into app.js
   go = async function (hash) { await route(hash); };
   render = function () {
-    if (!S.user) { document.body.classList.remove('selecting', 'viewing'); G.loaded = false; return renderLogin(); }
+    if (!S.user) { document.body.classList.remove('selecting', 'viewing'); G.loaded = false; startedFor = ''; return renderLogin(); }
+    setTimeout(photosStartup, 1500);
     if (document.querySelector('.pshell') && G.loaded) { renderView(true); return; }   // e.g. phone turned: just re-flow
     route(location.hash);
   };

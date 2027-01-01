@@ -200,12 +200,34 @@ async function load() {
   } catch (e) { toast(e.message); if (S.view === 'drive' && S.path) { S.path = ''; S.items = []; return nav('drive', ''); } S.items = []; }
   render();
   if (S.user && Q.oldFor !== S.user.name) { pendLoad(); if (Q.old.length && canEdit()) uploadPanel(); }
-  checkShared();
+  checkShared(); checkAppUpdate();
   clearInterval(statsTimer); statsTimer = setInterval(refreshStats, 30000);
 }
 async function refreshStats() {
   try { const x = await api('GET', '/api/stats'); S.stats = x; S.alerts = x.alerts || []; S.locks = x.locks || []; const q = document.getElementById('quota'); if (q) q.replaceWith(quotaEl()); const a = document.getElementById('alerts'); if (a) a.replaceWith(alertsEl()); } catch { /* ignore */ }
 }
+
+// ---------- Android apps: everyone must be on the newest version ----------
+const APP_KIND = NATIVE ? (/DamaniyaPhotosApp/.test(navigator.userAgent) ? 'photos' : 'cloud') : null;
+const verNum = v => String(v || '0').split('.').slice(0, 3).reduce((a, n, i) => a + (parseInt(n, 10) || 0) * [1e6, 1e3, 1][i], 0);
+let updShown = false;
+async function checkAppUpdate() {
+  if (!NATIVE || updShown) return;
+  let v; try { v = await (await fetch(apiUrl('/api/app-version'), { cache: 'no-store' })).json(); } catch { return; }
+  const want = v && v[APP_KIND]; if (!want || !want.name || verNum(NATIVE_INFO.version) >= verNum(want.name) || updShown) return;
+  updShown = true;
+  const name = APP_KIND === 'photos' ? 'Damaniya Photos' : 'Damaniya Cloud';
+  const url = apiUrl('/download/damaniya-' + APP_KIND + '.apk');
+  const msg = h('p', { class: 'muted' }, 'Takes about a minute. Your sign-in, fingerprint and settings stay as they are.');
+  const btn = h('button', { class: 'btn primary', onclick: () => {
+    if (NATIVE.installUpdate) { NATIVE.installUpdate(url); msg.textContent = 'Downloading the update… Android will then ask you to install it: tap Update.'; }
+    else { location.href = url; msg.textContent = 'Downloading… When it finishes, tap the download notification (or open the Downloads / Files app), open ' + 'damaniya-' + APP_KIND + '.apk and tap Update.'; }
+    btn.textContent = 'Download again';
+  } }, 'Update now');
+  document.body.append(h('div', { class: 'dc-update' }, h('div', { class: 'card' }, h('div', { class: 'dc-up-ic' }, '⬆️'), h('h2', {}, 'Update ' + name), h('p', {}, 'A new version (' + want.name + ') is ready with new features. Please update to keep using the app.'), btn, msg)));
+}
+setTimeout(checkAppUpdate, 2500); setTimeout(checkAppUpdate, 15000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkAppUpdate(); });
 
 // ---------- shared pieces ----------
 function quotaEl() {
@@ -731,14 +753,16 @@ function allDone() {
   toast(bad ? `${bad} file${bad === 1 ? '' : 's'} could not be uploaded. Tap ↻ Retry to try again.` : 'Upload finished');
   nativeBusy(false, '');
   if (!PHOTOS) load();
+  try { if (typeof window.dcUploadDone === 'function') window.dcUploadDone(Q.list.slice()); } catch { /* ignore */ }
   phoneCleanup();
 }
 // Android app: keep uploading with the screen off (a notification shows progress)
 let busyLast = '';
 function nativeBusy(on, text) { if (!NATIVE || !NATIVE.setBusy) return; const k = on + text; if (k === busyLast) return; busyLast = k; try { NATIVE.setBusy(on, text); } catch { /* older app */ } }
 // Android app + "Delete from phone after upload" ON: delete exactly the files the cloud has confirmed
+const canPhoneDelete = () => !!(NATIVE && NATIVE_INFO.canDelete && S.user && canEdit());
 async function phoneCleanup() {
-  if (!phoneDelete()) return;
+  if (!canPhoneDelete()) return;
   // never touch a file whose name+size also belongs to something that did NOT upload (failed / still waiting / given up)
   const notUp = new Set(Q.list.concat(Q.gone || []).filter(u => u.state !== 'done' && u.state !== 'skip').map(u => (u.file ? u.file.name : u.rel) + '|' + u.size));
   const cand = Q.list.filter(u => (u.state === 'done' || u.state === 'skip') && !u.phone && u.file && !notUp.has(u.file.name + '|' + u.size));
@@ -754,7 +778,12 @@ async function phoneCleanup() {
   }
   if (!ok.length) return;
   ok.forEach(u => { u.phone = 'asked'; });
-  try { NATIVE.deleteFiles(JSON.stringify(ok.map(u => ({ name: u.file.name, size: u.size })))); } catch { ok.forEach(u => { u.phone = null; }); }
+  const go = () => { try { NATIVE.deleteFiles(JSON.stringify(ok.map(u => ({ name: u.file.name, size: u.size })))); } catch { ok.forEach(u => { u.phone = null; }); } };
+  if (phoneDelete()) return go();   // "Delete from phone after upload" is ON: no question
+  const n = ok.length, vids = ok.filter(u => /^video\//.test(u.file.type || '')).length;
+  const what = vids === n ? (n === 1 ? 'video' : 'videos') : vids ? 'photos & videos' : (n === 1 ? 'photo' : 'photos');
+  modal('Delete from this phone?', h('div', {}, h('p', {}, `${n} ${what} ${n === 1 ? 'is' : 'are'} now safely in Damaniya. Delete ${n === 1 ? 'it' : 'them'} from this phone to free up space?`), h('p', { class: 'muted' }, 'If you keep them, nothing changes on your phone.')),
+    [{ text: 'Keep on phone', run: () => { ok.forEach(u => { u.phone = 'kept'; }); } }, { text: 'Delete from phone', cls: 'danger', run: () => go() }]);
 }
 // Android app: photos / videos / files shared to Damaniya Cloud from Gallery, Files, WhatsApp …
 let shareOpen = false;
@@ -783,7 +812,7 @@ async function checkShared() {
     fav.top.length > 1 ? h('p', { class: 'muted', style: 'margin:0' }, 'Your usual folders:') : null,
     fav.top.length > 1 ? chipBox : null,
     h('button', { class: 'btn', onclick: async () => { const d = await mPickFolder(dir); if (d != null) { dir = d; where.textContent = d || 'My Drive'; drawChips(); } } }, '📂 Choose another folder'),
-    phoneDelete() ? h('p', { class: 'muted' }, '🗑️ After uploading they will be deleted from this phone (your setting).') : null),
+    phoneDelete() ? h('p', { class: 'muted' }, '🗑️ After uploading they will be deleted from this phone (your setting).') : canPhoneDelete() ? h('p', { class: 'muted' }, 'After uploading you can choose to delete them from this phone.') : null),
   [{ text: 'Cancel', run: () => { shareOpen = false; try { NATIVE.clearShared(); } catch { /* ignore */ } } }, { text: 'Upload', cls: 'primary', run: () => start() }]);
 }
 window.dcShared = () => checkShared();
