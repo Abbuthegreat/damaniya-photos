@@ -1,7 +1,7 @@
 'use strict';
 // Damaniya Cloud service worker: makes the app installable and makes it open instantly.
 // It never stores anything from /api (your files and data are never cached on the phone by this).
-const VERSION = 'dc-v25';
+const VERSION = 'dc-v26';
 const SHELL = ['./', 'app.js', 'style.css', 'favicon.svg', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));

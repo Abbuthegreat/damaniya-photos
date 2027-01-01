@@ -633,6 +633,7 @@ function newMenu(e) {
     null, ['⬆️  File upload', () => pick(false)], ['📤  Folder upload', () => pick(true)]], r.left, r.bottom + 4);
 }
 function pick(folder) {
+  if (!folder) nTarget(S.path);
   const inp = h('input', { type: 'file', multiple: true, style: 'position:fixed;left:-9999px;opacity:0' }); if (folder) inp.webkitdirectory = true;
   document.body.append(inp);
   inp.onchange = () => { uploadFiles([...inp.files].map(f => ({ file: f, rel: folder ? f.webkitRelativePath : f.name }))); setTimeout(() => inp.remove(), 60000); };
@@ -743,6 +744,77 @@ function prog(u, n) {
 }
 // Android app: files from the phone's gallery / Share can arrive named like "1798817961328.jpg": use their real names
 // (needed so they are saved with the right name, and so the app can find and delete exactly those files afterwards)
+// ---------- Android app 1.11+: the app uploads picked photos itself (any number; keeps going with the app closed) ----------
+const NUP = !!(NATIVE && NATIVE.nUpTarget);
+const fmtN = n => Number(n || 0).toLocaleString();
+function nAuth() {
+  if (!NUP || !S.user) return;
+  const base = HOSTED ? API_BASE : location.origin;
+  try { NATIVE.upAuth(base || '', lsGet(K_FIXED) || '', lsGet('dc-token') || '', navigator.userAgent); } catch { /* older app */ }
+}
+/** the next photos picked on the phone go straight to this folder (and album), uploaded by the app */
+function nTarget(dir, album) {
+  if (!NUP || !S.user || !canEdit()) return;
+  nAuth();
+  try { NATIVE.nUpTarget(JSON.stringify({ dir: dir || '', album: album || '' })); } catch { /* older app */ }
+}
+let NUPW = null, nupHidden = false, nupBusy = false, nupAckAfterDelete = false;
+window.dcNUpStarting = n => { nupHidden = false; toast('Starting the upload of ' + fmtN(n) + (n === 1 ? ' item' : ' items') + '…'); };
+window.dcNUp = st => nupDraw(st);
+window.dcNUpNeedBase = async () => { try { await reconnect(); } catch { /* try again later */ } nAuth(); };
+function nupDraw(st) {
+  if (!st || !st.total) { if (NUPW) { NUPW.remove(); NUPW = null; } return; }
+  if (st.phase === 'done') { if (NUPW) { NUPW.remove(); NUPW = null; } nupFinish(); return; }
+  if (nupHidden) return;
+  if (!NUPW) {
+    NUPW = h('div', { class: 'uploads nup' },
+      h('div', { class: 'hd' }, h('span', { class: 'nup-t' }, 'Uploading'),
+        h('span', { class: 'acts' },
+          h('button', { class: 'btn small', onclick: async () => { if (await confirmBox('Stop uploading?', 'The photos that are already uploaded stay in Damaniya. The rest are not uploaded.', 'Stop')) { try { NATIVE.nUpCancel(); } catch { /* ignore */ } } } }, 'Stop'),
+          h('button', { class: 'btn small', 'aria-label': 'Hide', onclick: () => { nupHidden = true; NUPW.remove(); NUPW = null; toast('Still uploading in the background'); } }, '✕'))),
+      h('div', { class: 'body' }, h('div', { class: 'bar', style: 'margin-top:6px' }, h('i', { class: 'nup-b', style: 'width:0%' })), h('div', { class: 'muted nup-s', style: 'margin-top:6px' }, '')));
+    document.body.append(NUPW);
+  }
+  const fin = st.done + st.skipped + st.failed;
+  NUPW.querySelector('.nup-t').textContent = st.phase === 'check' && !st.done ? 'Checking ' + fmtN(st.total) + ' items… (' + fmtN(st.skipped) + ' already uploaded)' : 'Uploading ' + fmtN(fin) + ' of ' + fmtN(st.total);
+  NUPW.querySelector('.nup-b').style.width = (st.total ? Math.floor(fin * 100 / st.total) : 0) + '%';
+  NUPW.querySelector('.nup-s').textContent = [st.note, st.skipped ? fmtN(st.skipped) + ' were already uploaded' : '', st.failed ? fmtN(st.failed) + ' failed' : '', st.mb ? fmtN(st.mb) + ' MB sent' : ''].filter(Boolean).join(' · ') + (st.note ? '' : ' — you can close the app, it keeps uploading');
+}
+function nupSync() {
+  if (!NUP || !S.user) return;
+  nAuth();
+  let st = null; try { st = JSON.parse(NATIVE.nUpState()); } catch { return; }
+  if (st && st.total) nupDraw(st);
+}
+async function nupFinish() {
+  if (nupBusy || !S.user) return;
+  nupBusy = true;
+  let r = { ok: [], failed: [] }; try { r = JSON.parse(NATIVE.nUpResult()); } catch { /* ignore */ }
+  const nNew = r.ok.filter(x => x.new).length, nOld = r.ok.length - nNew;
+  toast((r.cancelled ? 'Upload stopped: ' : 'Upload finished: ') + fmtN(nNew) + ' uploaded' + (nOld ? ' · ' + fmtN(nOld) + ' were already there' : '') + (r.failed.length ? ' · ' + fmtN(r.failed.length) + ' could not be uploaded' : ''));
+  if (!PHOTOS) { try { load(); } catch { /* ignore */ } }
+  try { if (typeof window.dcNativeDone === 'function') await window.dcNativeDone(r); } catch { /* ignore */ }
+  const done = () => { try { NATIVE.nUpAck(); } catch { /* ignore */ } nupBusy = false; };
+  const askDelete = () => {
+    if (!r.ok.length || !canPhoneDelete()) return done();
+    const go = () => { nupAckAfterDelete = true; nupBusy = false; try { NATIVE.nUpDelete(); } catch { done(); } };
+    if (phoneDelete()) return go();
+    modal('Delete from this phone?', h('div', {}, h('p', {}, fmtN(r.ok.length) + (r.ok.length === 1 ? ' item is' : ' items are') + ' now safely in Damaniya. Delete ' + (r.ok.length === 1 ? 'it' : 'them') + ' from this phone to free up space?'),
+      h('p', { class: 'muted' }, 'If you keep them, nothing changes on your phone.' + (r.ok.length > 1500 ? ' Android asks you to allow it once for every 1,500.' : ''))),
+    [{ text: 'Keep on phone', run: done }, { text: 'Delete from phone', cls: 'danger', run: go }]);
+  };
+  if (r.failed.length) {
+    modal('Some items could not be uploaded', h('div', {}, h('p', {}, fmtN(r.failed.length) + ' could not be uploaded. Pick them again to retry.'),
+      h('div', { class: 'muted', style: 'max-height:40vh;overflow:auto;font-size:13px' }, ...r.failed.slice(0, 50).map(f => h('div', {}, f.n + ' — ' + f.e)), r.failed.length > 50 ? h('div', {}, '… and ' + fmtN(r.failed.length - 50) + ' more') : null)),
+    [{ text: 'OK', run: askDelete }]);
+  } else askDelete();
+}
+if (NUP) {
+  setInterval(() => { if (S.user) nAuth(); }, 20000);
+  setTimeout(nupSync, 3000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(nupSync, 500); });
+}
+
 function realNames(files) {
   if (!NATIVE || !NATIVE.pickedNames || !files || !files.length) return files;
   let arr = []; try { arr = JSON.parse(NATIVE.pickedNames()) || []; } catch { return files; }
@@ -854,6 +926,7 @@ async function checkShared() {
   const drawChips = () => chipBox.replaceChildren(...fav.top.map(f => h('button', { class: 'btn small' + (f.dir === dir ? ' primary' : ''), onclick: () => { dir = f.dir; where.textContent = dir || 'My Drive'; drawChips(); } }, '📁 ' + (f.dir ? f.dir.split('/').pop() : 'My Drive'))));
   drawChips();
   const start = () => {
+    nTarget(dir);
     const inp = h('input', { type: 'file', multiple: true, accept: 'dc-shared/*', style: 'position:fixed;left:-9999px;opacity:0' });
     document.body.append(inp);
     inp.onchange = () => { const keep = S.path; S.path = dir; uploadFiles([...inp.files].map(f => ({ file: f, rel: f.name }))); S.path = keep; shareOpen = false; setTimeout(() => inp.remove(), 60000); };
@@ -870,6 +943,7 @@ async function checkShared() {
 }
 window.dcShared = () => checkShared();
 window.dcPhoneDeleted = (n, ok, miss) => {
+  if (nupAckAfterDelete) { nupAckAfterDelete = false; try { NATIVE.nUpAck(); } catch { /* ignore */ } }
   const m = Array.isArray(miss) ? miss.length : 0;
   toast(ok && n ? `Deleted ${n} uploaded file${n === 1 ? '' : 's'} from this phone ✓` + (m ? ` · ${m} could not be found on the phone` : '') : m ? `Could not find ${m === 1 ? 'that file' : 'those files'} on this phone, so nothing was deleted.` : 'Nothing was deleted from this phone.');
   // tell the PC what happened, so odd Gallery apps can be handled (names and sizes only)
@@ -1488,6 +1562,7 @@ moveSel = async function () {
   try { await api('POST', '/api/move', { paths: [...S.sel], dest }); S.sel.clear(); toast('Moved'); load(); } catch (e) { toast(e.message); }
 };
 function pickAccept(accept, capture) {
+  if (!capture) nTarget(S.path);
   const inp = h('input', { type: 'file', multiple: !capture, accept, style: 'position:fixed;left:-9999px;opacity:0' }); if (capture) inp.setAttribute('capture', capture);
   document.body.append(inp);
   inp.onchange = () => { uploadFiles([...inp.files].map(f => ({ file: f, rel: f.name }))); setTimeout(() => inp.remove(), 60000); };

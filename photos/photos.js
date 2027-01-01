@@ -553,6 +553,8 @@
     return fav.top && fav.top.length ? fav.top[0].dir : S.user.name;   // where this person usually uploads; else a folder with their name
   }
   function pickFromPhone(albumId, shared) {
+    nTarget(G.upDir || S.user.name, albumId || '');   // the Android app uploads them itself (any number)
+    uploadFolder().then(d => { G.upDir = d; }).catch(() => {});
     const inp = h('input', { type: 'file', multiple: true, accept: shared ? 'dc-shared/*' : 'image/*,video/*', style: 'position:fixed;left:-9999px;opacity:0' });
     document.body.append(inp);
     inp.onchange = () => { const files = realNames([...inp.files].map(f => ({ file: f, rel: f.name }))).map(x => x.file); setTimeout(() => inp.remove(), 60000); if (files.length) uploadInto(albumId, files); };
@@ -566,6 +568,19 @@
     toast('Uploading ' + plural(files.length, 'item', 'items') + (a ? ' into "' + a.name + '"' : '') + ' · saved in Damaniya Cloud › ' + (dir || 'My Drive'));
     const keep = S.path; S.path = dir; try { await uploadFiles(files.map(f => ({ file: f, rel: f.name }))); } finally { S.path = keep; }
   }
+  // the Android app's own uploader has finished: put the new files into their albums
+  window.dcNativeDone = async r => {
+    const byAlbum = new Map();
+    for (const x of r.ok || []) if (x.a) { if (!byAlbum.has(x.a)) byAlbum.set(x.a, []); const p = x.p || ((x.d ? x.d + '/' : '') + x.n), i = p.lastIndexOf('/'); byAlbum.get(x.a).push({ dir: i > 0 ? p.slice(0, i) : '', name: p.slice(i + 1), size: x.s }); }
+    for (const [id, files] of byAlbum) {
+      try {
+        const res = await api('POST', '/api/p/albums/add-uploads', { id, files });
+        const a = (G.albums || []).find(x => x.id === id);
+        toast('Added ' + plural(res.added, 'item', 'items') + ' to "' + (a ? a.name : 'album') + '"' + (res.missing.length ? ' · ' + res.missing.length + ' will appear shortly' : ''));
+      } catch (e) { toast(e.message); }
+    }
+    try { await loadLibrary(); await loadSide(); if (!V && !document.querySelector('.ppick,.psheet-bg,.modal')) renderView(true); } catch { /* later */ }
+  };
   // app.js calls this when the uploads have finished: put the new files into their album
   window.dcUploadDone = async list => {
     const changed = [];
@@ -601,7 +616,7 @@
   }
   window.dcShared = () => checkPhoneShare();
   let startedFor = '';
-  function photosStartup() { if (!S.user || startedFor === S.user.name) return; startedFor = S.user.name; checkAppUpdate(); setTimeout(checkPhoneShare, 1200); }
+  function photosStartup() { if (!S.user || startedFor === S.user.name) return; startedFor = S.user.name; checkAppUpdate(); setTimeout(checkPhoneShare, 1200); if (canEdit()) uploadFolder().then(d => { G.upDir = d; }).catch(() => {}); setTimeout(nupSync, 1500); }
 
   // ---------------------------------------------------------------- People (faces)
   function learnNote(what) {
