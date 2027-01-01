@@ -633,7 +633,13 @@ async function moveSel() {
   if (dest == null) return;
   try { await api('POST', '/api/move', { paths: [...S.sel], dest: dest.replace(/^\/+|\/+$/g, '') }); S.sel.clear(); toast('Moved'); load(); } catch (e) { toast(e.message); }
 }
-function zipDownload(items) { download(mediaUrl('/api/zip?' + items.map(i => 'p=' + encodeURIComponent(pathOf(i))).join('&'))); }
+// any number of files: send the list to the PC first, then download the zip with a short link
+async function zipPaths(paths) {
+  if (paths.length <= 20) return download(mediaUrl('/api/zip?' + paths.map(p => 'p=' + encodeURIComponent(p)).join('&')));
+  try { const r = await api('POST', '/api/zip-prepare', { paths }); download(mediaUrl('/api/zip?t=' + r.id)); }
+  catch (e) { toast(e.message); }
+}
+function zipDownload(items) { zipPaths(items.map(pathOf)); }
 async function compressSel(items) {
   const def = items.length === 1 ? items[0].name : 'Archive';
   const n = await ask('Compress to zip', 'Name of the new zip file (saved in this folder)', def.replace(/\.[^.]+$/, ''), 'Compress'); if (!n) return;

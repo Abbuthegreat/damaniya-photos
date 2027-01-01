@@ -792,8 +792,7 @@
   function downloadItems(list) {
     if (!list.length) return;
     if (list.length === 1) return download(fileUrl(list[0].p, true));
-    if (list.length > 500) return toast('Pick at most 500 at a time');
-    download(mediaUrl('/api/zip?' + list.map(x => 'p=' + encodeURIComponent(x.p)).join('&')));
+    zipPaths(list.map(x => x.p));
     toast('Preparing a zip of ' + plural(list.length, 'item', 'items') + '…');
   }
   function mimeOf(it) {
@@ -804,7 +803,6 @@
     if (!list.length) return;
     // Android app: the app fetches the files and opens the phone's own Share menu (WhatsApp, Gmail, Bluetooth …)
     if (NATIVE && NATIVE.shareFiles) {
-      if (list.length > 30) return toast('Share up to 30 at a time (or use Download)');
       toast('Getting ' + plural(list.length, 'file', 'files') + ' ready to share…');
       window.dcShareProgress = (n, t) => { if (t > 1) toast('Getting files ready… ' + n + ' of ' + t); };
       window.dcShareDone = () => {};
@@ -813,7 +811,6 @@
       return;
     }
     if (NATIVE) return toast('Update the app to share (open the menu and tap the update when it appears).');
-    if (list.length > 10) return toast('Share up to 10 at a time (or use Download)');
     if (!navigator.share) { toast('This browser cannot share files, so they are being downloaded instead.'); return downloadItems(list); }
     toast('Getting ' + plural(list.length, 'file', 'files') + ' ready…');
     try {
