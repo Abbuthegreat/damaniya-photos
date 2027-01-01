@@ -227,7 +227,7 @@ async function checkAppUpdate() {
   window.dcUpdateFailed = why => { bar.style.display = 'none'; btn.disabled = false; btn.textContent = 'Try again'; msg.textContent = 'The update did not finish' + (why ? ': ' + why : '') + '. Tap Try again.'; };
   const btn = h('button', { class: 'btn primary', onclick: () => {
     if (NATIVE.installUpdate) { btn.disabled = true; btn.textContent = 'Updating…'; NATIVE.installUpdate(url); msg.textContent = 'Starting the update…'; if (!NATIVE.pickedNames) { msg.textContent = 'Downloading the update (see the notification)… then tap Update.'; setTimeout(() => { btn.disabled = false; btn.textContent = 'Download again'; }, 20000); } return; }
-    else { location.href = url; msg.textContent = 'Downloading… When it finishes, tap the download notification (or open the Downloads / Files app), open ' + 'damaniya-' + APP_KIND + '.apk and tap Update.'; }
+    else { location.href = apiUrl('/download/update/' + APP_KIND); msg.textContent = 'Downloading the update… When it finishes, tap the "download complete" notification and then tap Update. (This is the last time: from now on the app updates itself.)'; }
     btn.textContent = 'Download again';
   } }, 'Update now');
   document.body.append(h('div', { class: 'dc-update' }, h('div', { class: 'card' }, h('div', { class: 'dc-up-ic' }, '⬆️'), h('h2', {}, 'Update ' + name), h('p', {}, 'A new version (' + want.name + ') is ready with new features. Please update to keep using the app.'), btn, bar, msg)));
@@ -841,7 +841,12 @@ async function checkShared() {
   [{ text: 'Cancel', run: () => { shareOpen = false; try { NATIVE.clearShared(); } catch { /* ignore */ } } }, { text: 'Upload', cls: 'primary', run: () => start() }]);
 }
 window.dcShared = () => checkShared();
-window.dcPhoneDeleted = (n, ok) => toast(ok && n ? `Deleted ${n} uploaded file${n === 1 ? '' : 's'} from this phone ✓` : 'Nothing was deleted from this phone.');
+window.dcPhoneDeleted = (n, ok, miss) => {
+  const m = Array.isArray(miss) ? miss.length : 0;
+  toast(ok && n ? `Deleted ${n} uploaded file${n === 1 ? '' : 's'} from this phone ✓` + (m ? ` · ${m} could not be found on the phone` : '') : m ? `Could not find ${m === 1 ? 'that file' : 'those files'} on this phone, so nothing was deleted.` : 'Nothing was deleted from this phone.');
+  // tell the PC what happened, so odd Gallery apps can be handled (names and sizes only)
+  api('POST', '/api/client-note', { kind: 'phone-delete', deleted: ok ? n : 0, missed: (miss || []).slice(0, 20), app: APP_KIND + ' ' + (NATIVE_INFO.version || '') }).catch(() => {});
+};
 function phoneDeleteDialog() {
   const on = !!(S.user.prefs && S.user.prefs.deleteAfterUpload);
   modal('Delete from phone after upload', h('div', { style: 'display:grid;gap:8px' },
