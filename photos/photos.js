@@ -513,7 +513,7 @@
   function pickFromPhone(albumId, shared) {
     const inp = h('input', { type: 'file', multiple: true, accept: shared ? 'dc-shared/*' : 'image/*,video/*', style: 'position:fixed;left:-9999px;opacity:0' });
     document.body.append(inp);
-    inp.onchange = () => { const files = [...inp.files]; setTimeout(() => inp.remove(), 60000); if (files.length) uploadInto(albumId, files); };
+    inp.onchange = () => { const files = realNames([...inp.files].map(f => ({ file: f, rel: f.name }))).map(x => x.file); setTimeout(() => inp.remove(), 60000); if (files.length) uploadInto(albumId, files); };
     inp.addEventListener('cancel', () => inp.remove());
     inp.click();
   }

@@ -326,3 +326,4 @@ input::selection,textarea::selection{background:#b3d4fc}
 .dc-update{position:fixed;inset:0;z-index:2147483000;background:var(--bg,#fff);display:grid;place-items:center;padding:24px}
 .dc-update .card{max-width:380px;text-align:center;display:grid;gap:12px;box-shadow:none;background:transparent}
 .dc-update h2{margin:0}.dc-update .dc-up-ic{font-size:46px}.dc-update .btn{font-size:17px;padding:14px}
+.dc-update .dc-up-bar{display:none;height:10px;border-radius:6px;background:rgba(127,127,127,.2);overflow:hidden}.dc-update .dc-up-bar i{display:block;height:100%;width:0;background:#1e9e58;transition:width .2s}

@@ -219,12 +219,18 @@ async function checkAppUpdate() {
   const name = APP_KIND === 'photos' ? 'Damaniya Photos' : 'Damaniya Cloud';
   const url = apiUrl('/download/damaniya-' + APP_KIND + '.apk');
   const msg = h('p', { class: 'muted' }, 'Takes about a minute. Your sign-in, fingerprint and settings stay as they are.');
+  const bar = h('div', { class: 'dc-up-bar' }, h('i'));
+  window.dcUpdateProgress = (p, stage) => {
+    bar.style.display = 'block'; bar.firstChild.style.width = (p < 0 ? 100 : p) + '%';
+    msg.textContent = stage === 'install' ? 'Installing… if Android asks, tap Update. The app restarts by itself.' : p < 0 ? 'Downloading the update…' : 'Downloading the update… ' + p + '%';
+  };
+  window.dcUpdateFailed = why => { bar.style.display = 'none'; btn.disabled = false; btn.textContent = 'Try again'; msg.textContent = 'The update did not finish' + (why ? ': ' + why : '') + '. Tap Try again.'; };
   const btn = h('button', { class: 'btn primary', onclick: () => {
-    if (NATIVE.installUpdate) { NATIVE.installUpdate(url); msg.textContent = 'Downloading the update… Android will then ask you to install it: tap Update.'; }
+    if (NATIVE.installUpdate) { btn.disabled = true; btn.textContent = 'Updating…'; NATIVE.installUpdate(url); msg.textContent = 'Starting the update…'; if (!NATIVE.pickedNames) { msg.textContent = 'Downloading the update (see the notification)… then tap Update.'; setTimeout(() => { btn.disabled = false; btn.textContent = 'Download again'; }, 20000); } return; }
     else { location.href = url; msg.textContent = 'Downloading… When it finishes, tap the download notification (or open the Downloads / Files app), open ' + 'damaniya-' + APP_KIND + '.apk and tap Update.'; }
     btn.textContent = 'Download again';
   } }, 'Update now');
-  document.body.append(h('div', { class: 'dc-update' }, h('div', { class: 'card' }, h('div', { class: 'dc-up-ic' }, '⬆️'), h('h2', {}, 'Update ' + name), h('p', {}, 'A new version (' + want.name + ') is ready with new features. Please update to keep using the app.'), btn, msg)));
+  document.body.append(h('div', { class: 'dc-update' }, h('div', { class: 'card' }, h('div', { class: 'dc-up-ic' }, '⬆️'), h('h2', {}, 'Update ' + name), h('p', {}, 'A new version (' + want.name + ') is ready with new features. Please update to keep using the app.'), btn, bar, msg)));
 }
 setTimeout(checkAppUpdate, 2500); setTimeout(checkAppUpdate, 15000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkAppUpdate(); });
@@ -709,8 +715,27 @@ function prog(u, n) {
   u.pct = u.size ? n / u.size * 100 : 100;
   if (u.el) { u.el.querySelector('.bar i').style.width = u.pct + '%'; u.el.lastChild.textContent = `${fmtSize(n)} / ${fmtSize(u.size)}`; }
 }
+// Android app: files from the phone's gallery / Share can arrive named like "1798817961328.jpg": use their real names
+// (needed so they are saved with the right name, and so the app can find and delete exactly those files afterwards)
+function realNames(files) {
+  if (!NATIVE || !NATIVE.pickedNames || !files || !files.length) return files;
+  let arr = []; try { arr = JSON.parse(NATIVE.pickedNames()) || []; } catch { return files; }
+  if (!arr.length) return files;
+  const used = new Set();
+  return files.map((f, i) => {
+    const file = f.file; if (!file) return f;
+    let j = arr.findIndex((a, k) => !used.has(k) && a && a.size > 0 && a.size === file.size);
+    if (j < 0 && arr.length === files.length && !used.has(i)) j = i;
+    if (j < 0) return f;
+    used.add(j);
+    const name = arr[j].name; if (!name || name === file.name) return f;
+    const nf = new File([file], name, { type: file.type, lastModified: file.lastModified });
+    return Object.assign({}, f, { file: nf, rel: f.rel === file.name ? name : f.rel });
+  });
+}
 async function uploadFiles(files, resumeOnly) {
   if (!files || !files.length) return;
+  files = realNames(files);
   pendLoad();
   const byName = new Map(); for (const p of Q.old) { const k = p.rel.split('/').pop() + '|' + p.size; if (!byName.has(k)) byName.set(k, p); }
   const busy = new Set(Q.list.filter(u => UP_ACTIVE.includes(u.state)).map(u => pendId(u.dir, u.rel, u.size)));
