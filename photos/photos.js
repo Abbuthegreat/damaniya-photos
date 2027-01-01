@@ -212,7 +212,7 @@
         if (!st.nodes.has(i)) { const el = rowEl(st.rows[i], i); st.nodes.set(i, el); wrap.append(el); }
         const r = st.rows[i]; if (!r.head && r.y + r.h > scrollY - st.top - 50 && r.y < scrollY - st.top + innerHeight + 50) for (let k = r.a; k < r.b; k++) vis.push(list[k].id);
       }
-      for (const [i, el] of st.nodes) if (!keep.has(i)) { el.remove(); st.nodes.delete(i); }
+      for (const [i, el] of st.nodes) if (!keep.has(i) && i !== st.pin) { el.remove(); st.nodes.delete(i); }   // (the row under the finger stays, or the phone loses the touch)
       prioritize(vis);
       if (opt.onScroll) opt.onScroll(st);
     }
@@ -222,10 +222,12 @@
     wrap.addEventListener('pointerdown', e => {
       const t = e.target.closest('.pt'); if (!t || e.button > 0) return;
       const i = +t.dataset.i;
-      press = { i, x: e.clientX, y: e.clientY, long: false, timer: setTimeout(() => { if (!press) return; press.long = true; if (navigator.vibrate) navigator.vibrate(15); toggle(i); }, 480) };
+      const rowEl0 = t.closest('.pg-r'); st.pin = rowEl0 ? +rowEl0.dataset.r : -1;
+      press = { i, x: e.clientX, y: e.clientY, long: false, timer: setTimeout(() => { if (!press) return; press.long = true; if (navigator.vibrate) navigator.vibrate(15); startDrag(i, press.x, press.y); }, 480) };
     });
     const cancel = e => { if (press && (!e || Math.hypot(e.clientX - press.x, e.clientY - press.y) > 12)) { clearTimeout(press.timer); if (!press.long) press = null; } };
-    wrap.addEventListener('pointermove', cancel); wrap.addEventListener('pointercancel', () => { if (press) clearTimeout(press.timer); press = null; });
+    wrap.addEventListener('pointermove', e => { if (drag && e.pointerType === 'mouse') { moveDrag(e.clientX, e.clientY); return; } cancel(e); });
+    addEventListener('pointerup', e => { if (e.pointerType === 'mouse') endDrag(); }); wrap.addEventListener('pointercancel', () => { if (press) clearTimeout(press.timer); press = null; });
     wrap.addEventListener('click', e => {
       const t = e.target.closest('.pt'); if (!t) return;
       const i = +t.dataset.i;
@@ -235,6 +237,46 @@
       openViewer(list, i, opt.ctx);
     });
     wrap.addEventListener('contextmenu', e => { if (e.target.closest('.pt')) e.preventDefault(); });
+    // long-press, then slide: select (or unselect) everything from the first photo to the one under the finger, like a phone gallery
+    let drag = null;
+    function startDrag(i, x, y) {
+      const base = new Set(G.sel);
+      toggle(i);
+      drag = { anchor: i, add: G.sel.has(list[i].id), base, cur: i, x, y, v: 0, raf: 0 };
+      document.body.classList.add('dragsel');
+    }
+    function tileAt(x, y) {
+      // the finger may be over the top bar / bottom bar (while scrolling) or over a day heading: look just inside the photos
+      const top = (topEl ? topEl.getBoundingClientRect().bottom : 0) + 6, nav = document.querySelector('.pnav'), bot = (nav && nav.offsetParent ? nav.getBoundingClientRect().top : innerHeight) - 6;
+      const wr = wrap.getBoundingClientRect(), cx = Math.min(Math.max(x, wr.left + 4), wr.right - 4), cy = Math.min(Math.max(y, top), bot);
+      for (const dy of [0, -24, 24, -48, 48]) {
+        const el = document.elementFromPoint(cx, cy + dy); const t = el && el.closest && el.closest('.pt');
+        if (t && wrap.contains(t)) return +t.dataset.i;
+      }
+      return -1;
+    }
+    function applyDrag(j) {
+      if (j < 0 || j === drag.cur) return;
+      drag.cur = j;
+      const a = Math.min(drag.anchor, j), b = Math.max(drag.anchor, j);
+      G.sel.clear(); for (const id of drag.base) G.sel.add(id);
+      for (let k = a; k <= b; k++) drag.add ? G.sel.add(list[k].id) : G.sel.delete(list[k].id);
+      last = j; G.selCtx = opt.ctx || null; selChanged();
+    }
+    function moveDrag(x, y) {
+      if (!drag) return;
+      drag.x = x; drag.y = y;
+      applyDrag(tileAt(x, y));
+      // near the top or bottom edge: keep scrolling (faster the closer the finger is to the edge)
+      const topZone = (topEl ? topEl.getBoundingClientRect().bottom : 60) + 50, botZone = innerHeight - ((document.querySelector('.pnav') || {}).offsetHeight || 0) - 60;
+      drag.v = y < topZone ? -Math.min(28, (topZone - y) / 2 + 4) : y > botZone ? Math.min(28, (y - botZone) / 2 + 4) : 0;
+      if (drag.v && !drag.raf) { const step = () => { if (!drag || !drag.v) { if (drag) drag.raf = 0; return; } scrollBy(0, drag.v); applyDrag(tileAt(drag.x, drag.y)); drag.raf = requestAnimationFrame(step); }; drag.raf = requestAnimationFrame(step); }
+    }
+    function endDrag() { st.pin = -1; if (!drag) return; cancelAnimationFrame(drag.raf); drag = null; document.body.classList.remove('dragsel'); }
+    // on phones the page must not scroll while sliding to select
+    wrap.addEventListener('touchmove', e => { if (!drag || e.touches.length !== 1) return; e.preventDefault(); moveDrag(e.touches[0].clientX, e.touches[0].clientY); }, { passive: false });
+    wrap.addEventListener('touchend', () => endDrag()); wrap.addEventListener('touchcancel', () => endDrag());
+    addEventListener('touchend', () => endDrag(), { passive: true });
     function toggle(i) { last = i; const id = list[i].id; G.sel.has(id) ? G.sel.delete(id) : G.sel.add(id); G.selCtx = opt.ctx || null; selChanged(); }
     // pinch with two fingers: bigger / smaller tiles
     let pinch = null;

@@ -282,3 +282,5 @@ body.viewing .scr{display:none}
 .pol{display:flex;align-items:center;gap:8px}.pol b{display:block;font-size:14px}.pol small{color:var(--pm,#667);font-size:12px}
 .pol-av{position:relative;display:inline-flex}.pol .dot{position:absolute;right:-1px;bottom:-1px;width:11px;height:11px;border-radius:50%;background:#22c55e;border:2px solid var(--pbg,#fff)}
 .pol-last{margin:10px 0 0}
+
+body.dragsel .pg{touch-action:none}body.dragsel{overscroll-behavior:none}
