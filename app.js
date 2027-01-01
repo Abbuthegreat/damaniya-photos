@@ -518,11 +518,11 @@ function renderFiles(main) {
     main.append(h('div', { class: 'empty' }, h('div', { style: 'font-size:60px' }, S.view === 'trash' ? '🗑️' : '📂'), S.view === 'trash' ? 'Trash is empty' : S.view === 'search' ? 'No matches' : canEdit() ? 'This folder is empty. Drag files here or press New → File upload.' : 'This folder is empty.'));
   } else if (S.mode === 'grid') {
     const folders = S.items.filter(isFolder), files = S.items.filter(i => !isFolder(i));
-    if (folders.length) { main.append(h('h3', { class: 'sec' }, 'Folders'), h('div', { class: 'grid' }, folders.map(tile))); }
-    if (files.length) { main.append(h('h3', { class: 'sec' }, 'Files'), h('div', { class: 'grid' }, files.map(tile))); }
+    if (folders.length) { const g = h('div', { class: 'grid' }); main.append(h('h3', { class: 'sec' }, 'Folders'), g); inSteps(g, folders, tile); }
+    if (files.length) { const g = h('div', { class: 'grid' }); main.append(h('h3', { class: 'sec' }, 'Files'), g); inSteps(g, files, tile); }
   } else {
     const trash = S.view === 'trash';
-    const rows = S.items.map(it => {
+    const rowOf = it => {
       const p = trash ? it.id : pathOf(it), isF = isFolder(it);
       const by = trash ? it.uploadedBy : it.by, at = trash ? it.uploadedAt : it.at;
       return h('tr', { class: 'row' + (S.sel.has(p) ? ' sel' : ''), onclick: e => rowClick(e, it), oncontextmenu: e => { e.preventDefault(); if (!S.sel.has(p)) { S.sel.clear(); S.sel.add(p); } ctxMenu(e, it); } },
@@ -534,10 +534,30 @@ function renderFiles(main) {
         h('td', { class: 'muted' }, at ? fmtDT(at) : '—'),
         trash ? h('td', { class: 'muted' }, it.by || '') : h('td', { class: 'muted' }, it.disk || ''),
         h('td', {}, trash ? null : moreBtn(it)));
-    });
-    main.append(h('div', { class: 'tablewrap' }, h('table', { class: 'list' }, h('tr', {}, h('th', {}), h('th', {}, 'Name'), h('th', {}, 'Uploaded by'), h('th', {}, 'Size'), h('th', {}, trash ? 'File date' : 'Modified'), h('th', {}, 'Uploaded on'), h('th', {}, trash ? 'Deleted by' : 'Disk'), h('th', {})), rows)));
+    };
+    const tbl = h('table', { class: 'list' });
+    tbl.append(h('tr', {}, h('th', {}), h('th', {}, 'Name'), h('th', {}, 'Uploaded by'), h('th', {}, 'Size'), h('th', {}, trash ? 'File date' : 'Modified'), h('th', {}, 'Uploaded on'), h('th', {}, trash ? 'Deleted by' : 'Disk'), h('th', {})));
+    main.append(h('div', { class: 'tablewrap' }, tbl)); inSteps(tbl, S.items, rowOf);
   }
   if (S.view === 'drive' && canEdit()) setupDrop(main);
+}
+// big folders (thousands of photos): show the first few hundred, then more as you scroll down
+function inSteps(box, list, make) {
+  const key = S.view + '|' + S.path + '|' + S.query;
+  if (S.stepKey !== key) { S.stepKey = key; S.stepShown = 400; }
+  let n = Math.min(list.length, S.stepShown);
+  box.append(...list.slice(0, n).map(make));
+  if (n >= list.length) return;
+  const st = { class: 'muted', style: 'grid-column:1/-1;padding:16px;text-align:center' };
+  const more = box.tagName === 'TABLE' ? h('tr', {}, h('td', Object.assign({ colspan: 8 }, st), 'Loading more…')) : h('div', st, 'Loading more…');
+  box.append(more);
+  const io = new IntersectionObserver(es => {
+    if (!es.some(e => e.isIntersecting)) return;
+    const next = Math.min(list.length, n + 400);
+    more.before(...list.slice(n, next).map(make)); n = next; S.stepShown = Math.max(S.stepShown, n);
+    if (n >= list.length) { io.disconnect(); more.remove(); }
+  }, { rootMargin: '1200px' });
+  io.observe(more);
 }
 function tile(it) {
   const trash = S.view === 'trash';
@@ -705,7 +725,7 @@ function pendSave() { clearTimeout(pendT); pendT = setTimeout(pendWrite, 300); }
 function pendWrite() {
   if (!S.user || Q.oldFor !== S.user.name) return;
   const now = Q.list.filter(u => UP_ACTIVE.includes(u.state) || u.state === 'fail').map(u => ({ dir: u.dir, rel: u.rel, size: u.size }));
-  const all = Q.old.concat(now).slice(-3000);
+  const all = Q.old.concat(now).slice(-25000);
   if (all.length) lsSet(pendKey(), JSON.stringify(all)); else lsDel(pendKey());
 }
 function setUp(u, state, text, pct) {
@@ -727,10 +747,12 @@ function realNames(files) {
   if (!NATIVE || !NATIVE.pickedNames || !files || !files.length) return files;
   let arr = []; try { arr = JSON.parse(NATIVE.pickedNames()) || []; } catch { return files; }
   if (!arr.length) return files;
-  const used = new Set();
+  const used = new Set(), bySize = new Map();   // size -> unused positions (fast even for tens of thousands)
+  arr.forEach((a, k) => { if (a && a.size > 0) { if (!bySize.has(a.size)) bySize.set(a.size, []); bySize.get(a.size).push(k); } });
   return files.map((f, i) => {
     const file = f.file; if (!file) return f;
-    let j = arr.findIndex((a, k) => !used.has(k) && a && a.size > 0 && a.size === file.size);
+    const same = bySize.get(file.size); let j = -1;
+    while (same && same.length) { const k = same.shift(); if (!used.has(k)) { j = k; break; } }
     if (j < 0 && arr.length === files.length && !used.has(i)) j = i;
     if (j < 0) return f;
     used.add(j);
@@ -754,9 +776,9 @@ async function uploadFiles(files, resumeOnly) {
     if (busy.has(id)) { dup++; continue; }
     busy.add(id);
     if (p) byName.delete(p.rel.split('/').pop() + '|' + size);
-    Q.old = Q.old.filter(x => pendId(x.dir, x.rel, x.size) !== id);
     add.push(u);
   }
+  if (Q.old.length) { const ids = new Set(add.map(u => pendId(u.dir, u.rel, u.size))); Q.old = Q.old.filter(x => !ids.has(pendId(x.dir, x.rel, x.size))); }
   if (!add.length) {
     toast(dup ? 'Those files are already in the upload list.' : resumeOnly ? `None of those ${ignored} files were in the unfinished list — they are probably uploaded already.` : 'Nothing to upload.');
     if (Q.panel) uploadPanel();
@@ -877,9 +899,17 @@ function uploadPanel() {
     document.body.append(Q.panel);
   }
   const body = Q.panel.querySelector('.body');
-  for (const u of Q.list) if (!u.el) {
-    u.el = h('div', { class: 'u', onclick: () => { if (u.state === 'fail' || u.state === 'retry') retryOne(u); } }, h('div', {}, u.rel), h('div', { class: 'bar', style: 'margin-top:4px' }, h('i', { style: 'width:' + (u.state === 'done' || u.state === 'skip' ? 100 : 0) + '%' })), h('div', { class: 'muted', style: 'margin-top:2px' }, 'Checking…'));
-    body.append(u.el);
+  const mkRow = u => { u.el = h('div', { class: 'u', onclick: () => { if (u.state === 'fail' || u.state === 'retry') retryOne(u); } }, h('div', {}, u.rel), h('div', { class: 'bar', style: 'margin-top:4px' }, h('i', { style: 'width:' + (u.state === 'done' || u.state === 'skip' ? 100 : 0) + '%' })), h('div', { class: 'muted', style: 'margin-top:2px' }, u.state === 'check' ? 'Checking…' : 'Waiting…')); body.append(u.el); };
+  if (Q.list.length <= 300) { for (const u of Q.list) if (!u.el) mkRow(u); }
+  else {
+    // thousands of files: only show the ones still to do (a few hundred at a time) so the phone stays fast
+    const fin = u => u.state === 'done' || u.state === 'skip';
+    let rows = 0, left = 0;
+    for (const u of Q.list) { if (u.el && fin(u)) { u.el.remove(); u.el = null; } else if (u.el) rows++; if (!fin(u)) left++; }
+    for (const u of Q.list) { if (rows >= 200) break; if (!u.el && !fin(u)) { mkRow(u); rows++; } }
+    let more = body.querySelector('.umore');
+    if (left > rows) { if (!more) more = h('div', { class: 'umore muted', style: 'padding:8px 0' }); more.textContent = '… and ' + (left - rows).toLocaleString() + ' more waiting'; body.append(more); }
+    else if (more) more.remove();
   }
   const n = s => Q.list.filter(x => x.state === s).length;
   const done = n('done') + n('skip'), bad = n('fail'), waiting = n('retry'), active = Q.list.filter(x => UP_ACTIVE.includes(x.state)).length;
@@ -1590,10 +1620,10 @@ function mEmpty(main) {
     h('p', {}, trash ? 'Deleted items wait here until an admin empties the trash.' : S.view === 'search' ? 'Try a different word.' : (canEdit() ? 'Tap ＋ to add photos, videos or files.' : 'Nothing here yet.'))));
 }
 function mFilesInto(host, items) {
-  if (S.mode === 'list') { host.append(h('div', { class: 'm-list' }, items.map(mRow))); return; }
+  if (S.mode === 'list') { const l = h('div', { class: 'm-list' }); host.append(l); inSteps(l, items, mRow); return; }
   const folders = items.filter(isFolder), files = items.filter(i => !isFolder(i));
-  if (folders.length) host.append(h('div', { class: 'm-folders' }, folders.map(mFolderChip)));
-  if (files.length) host.append(h('div', { class: 'm-grid' }, files.map(mTile)));
+  if (folders.length) { const f = h('div', { class: 'm-folders' }); host.append(f); inSteps(f, folders, mFolderChip); }
+  if (files.length) { const g = h('div', { class: 'm-grid' }); host.append(g); inSteps(g, files, mTile); }
 }
 function mFiles(main) {
   if (S.view === 'drive' && !S.path) { const q = mQuotaChip(); if (q) main.append(q); }
