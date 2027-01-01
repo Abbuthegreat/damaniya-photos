@@ -796,10 +796,25 @@
     download(mediaUrl('/api/zip?' + list.map(x => 'p=' + encodeURIComponent(x.p)).join('&')));
     toast('Preparing a zip of ' + plural(list.length, 'item', 'items') + '…');
   }
+  function mimeOf(it) {
+    const ext = (it.p.split('.').pop() || '').toLowerCase();
+    return ({ jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', heic: 'image/heic', heif: 'image/heif', mp4: 'video/mp4', mov: 'video/quicktime', '3gp': 'video/3gpp', mkv: 'video/x-matroska', webm: 'video/webm', avi: 'video/x-msvideo' })[ext] || (it.v ? 'video/*' : 'image/*');
+  }
   async function shareItems(list) {
     if (!list.length) return;
+    // Android app: the app fetches the files and opens the phone's own Share menu (WhatsApp, Gmail, Bluetooth …)
+    if (NATIVE && NATIVE.shareFiles) {
+      if (list.length > 30) return toast('Share up to 30 at a time (or use Download)');
+      toast('Getting ' + plural(list.length, 'file', 'files') + ' ready to share…');
+      window.dcShareProgress = (n, t) => { if (t > 1) toast('Getting files ready… ' + n + ' of ' + t); };
+      window.dcShareDone = () => {};
+      window.dcShareFailed = why => toast('Could not share' + (why ? ': ' + why : ''));
+      NATIVE.shareFiles(JSON.stringify(list.map(it => ({ url: new URL(fileUrl(it.p), location.href).href, name: it.p.split('/').pop(), mime: mimeOf(it) }))));
+      return;
+    }
+    if (NATIVE) return toast('Update the app to share (open the menu and tap the update when it appears).');
     if (list.length > 10) return toast('Share up to 10 at a time (or use Download)');
-    if (!navigator.share) return toast('Sharing is not available in this browser. Use Download instead.');
+    if (!navigator.share) { toast('This browser cannot share files, so they are being downloaded instead.'); return downloadItems(list); }
     toast('Getting ' + plural(list.length, 'file', 'files') + ' ready…');
     try {
       const files = [];
