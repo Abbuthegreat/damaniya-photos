@@ -21,6 +21,7 @@
     back: '<path d="M15 5l-7 7 7 7"/>', close: '<path d="M6 6l12 12M18 6L6 18"/>',
     heart: '<path d="M12 20s-7.5-4.6-9.2-9.3A5 5 0 0 1 12 7.2a5 5 0 0 1 9.2 3.5C19.5 15.4 12 20 12 20z"/>',
     share: '<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.2 10.8l7.6-3.6M8.2 13.2l7.6 3.6"/>',
+    logout: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H4"/>',
     download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>', info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
     more: '<circle cx="12" cy="5" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="19" r="1.3" fill="currentColor"/>',
     plus: '<path d="M12 5v14M5 12h14"/>', check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>', play: '<path d="M8 5l11 7-11 7z" fill="currentColor"/>',
@@ -563,11 +564,26 @@
   }
 
   // ---------------------------------------------------------------- Members (uploads per account)
+  const agoText = sec => sec < 60 ? 'just now' : sec < 3600 ? Math.round(sec / 60) + ' min ago' : sec < 86400 ? Math.round(sec / 3600) + ' h ago' : Math.round(sec / 86400) + ' days ago';
+  function onlineBox() {
+    const box = h('div', { class: 'ponline' });
+    if (S.user.role !== 'admin') return null;
+    const load = async () => {
+      if (!box.isConnected && box.dataset.on) return; box.dataset.on = 1;
+      let r; try { r = await api('GET', '/api/p/online'); } catch { return; }
+      const on = r.users.filter(u => u.online), off = r.users.filter(u => !u.online).slice(0, 8);
+      box.replaceChildren(h('div', { class: 'phead sub' }, h('h3', {}, 'Online now'), h('span', { class: 'muted' }, on.length ? plural(on.length, 'person', 'people') : 'nobody')),
+        h('div', { class: 'pol-list' }, on.map(u => h('div', { class: 'pol on' }, h('span', { class: 'pol-av' }, avatar(u.name), h('i', { class: 'dot' })), h('div', {}, h('b', {}, u.name), h('small', {}, u.app + ' · ' + u.dev))))),
+        off.length ? h('p', { class: 'muted small pol-last' }, 'Recently: ' + off.map(u => u.name + ' (' + agoText(u.ago) + ')').join(', ')) : '');
+    };
+    load(); const t = setInterval(() => { if (!box.isConnected) clearInterval(t); else if (!document.hidden) load(); }, 30000);
+    return box;
+  }
   function viewMembers() {
     topBar();
     const by = new Map(); for (const it of G.items) { const k = it.by || ''; let a = by.get(k); if (!a) by.set(k, a = []); a.push(it); }
     const rows = [...by.entries()].sort((a, b) => (a[0] === '') - (b[0] === '') || b[1].length - a[1].length);
-    mainSet(h('div', { class: 'phead' }, h('h2', {}, 'Members'), h('span', { class: 'muted' }, 'Who uploaded what')),
+    mainSet(h('div', { class: 'phead' }, h('h2', {}, 'Members'), h('span', { class: 'muted' }, 'Who uploaded what')), onlineBox(),
       h('div', { class: 'pmembers' }, rows.map(([name, list]) => {
         const strip = h('div', { class: 'pm-strip' }, list.slice(0, 4).map(it => { const i = h('img', { alt: '' }); thumb(i, it.id); return i; }));
         return h('a', { class: 'pmember', href: '#members/' + encodeURIComponent(name || '~') }, name ? avatar(name, 'big') : h('span', { class: 'pav big unk' }, '?'), h('div', { class: 'pm-t' }, h('b', {}, name || 'Not recorded'), h('small', {}, countLine(list)), name ? null : h('small', { class: 'muted' }, 'Copied straight onto the disks')), strip);
@@ -643,13 +659,19 @@
   }
   function accountMenu() {
     const s = G.status || {};
-    const learning = s.total ? (s.thumbs < s.total ? `Preparing thumbnails: ${num(s.thumbs)} / ${num(s.total)}` : s.ai && s.smart < s.total ? `Learning faces & things: ${Math.round(100 * s.smart / s.total)}%` : s.ai && s.words < s.total ? `Reading text in photos: ${Math.round(100 * s.words / s.total)}%` : 'Library is up to date') : '';
+    const pc = n => Math.floor(100 * n / Math.max(1, s.total));
+    const learning = s.total ? (s.thumbs < s.total ? `Step 1 of 3 · Thumbnails ${pc(s.thumbs)}%` : s.ai && s.smart < s.total ? `Step 2 of 3 · Faces & things ${pc(s.smart)}%` : s.ai && s.words < s.total ? `Step 3 of 3 · Words in photos ${pc(s.words)}%` : 'Library is up to date') : '';
+    const why = s.paused ? `Paused while someone is using Damaniya · carries on after ${s.idleMin || 2} min of no use` : s.thumbs < s.total ? 'Faces (People) start after the thumbnails are done' : '';
     sheet(S.user.name + ' · ' + S.user.role, [
-      learning ? { label: learning, sub: num(s.total || 0) + ' photos & videos · ' + plural(s.people || 0, 'person', 'people') + ' found', icon: 'spark', run: async () => { G.status = await api('GET', '/api/p/status'); accountMenu(); } } : null,
+      learning ? { label: learning, sub: (why ? why + ' · ' : '') + num(s.total || 0) + ' photos & videos · ' + plural(s.people || 0, 'person', 'people') + ' found', icon: 'spark', run: async () => { G.status = await api('GET', '/api/p/status'); accountMenu(); } } : null,
+      S.user.role === 'admin' ? { label: 'Who is online', icon: 'people', run: () => { location.hash = '#members'; } } : null,
       { label: 'Picture size', icon: 'grid', run: zoomMenu },
       { label: 'Open Damaniya Cloud (files)', icon: 'cloud', run: () => { location.href = HOSTED ? LAUNCHER : '../'; } },
       typeof fingerprintDialog === 'function' ? { label: 'Fingerprint sign-in', icon: 'user', run: fingerprintDialog } : null,
-      isStandalone() ? null : { label: 'Install the Photos app', icon: 'download', run: () => installApp() },
+      NATIVE ? null : /Android/i.test(navigator.userAgent) ? { label: 'Get the Android app', sub: 'Damaniya Photos for Android', icon: 'download', run: () => sheet('Damaniya Photos app', [
+        { label: 'Download the Android app', sub: 'Faster, opens straight from your home screen · install the file when it finishes', icon: 'download', run: () => { const l = h('a', { href: apiUrl('/download/damaniya-photos.apk'), download: 'damaniya-photos.apk' }); document.body.append(l); l.click(); l.remove(); toast('Downloading… open the file to install'); } },
+        isStandalone() ? null : { label: 'Add to home screen instead', sub: 'The web app, no download', icon: 'grid', run: () => installApp() }]) }
+        : isStandalone() ? null : { label: 'Install the Photos app', icon: 'download', run: () => installApp() },
       { label: 'Sign out', icon: 'logout', run: async () => { try { await api('POST', '/api/logout'); } catch { /* ignore */ } S.user = null; G.loaded = false; location.hash = ''; render(); } },
     ]);
   }
@@ -869,5 +891,6 @@
     try { const ch = await loadLibrary(); await loadSide(); if (ch && !V && !document.querySelector('.ppick')) renderView(true); } catch { /* offline */ }
   });
   // keep the progress fresh while the PC is still learning
+  setInterval(async () => { if (S.user && !document.hidden) try { G.status = await api('GET', '/api/p/status'); } catch { /* offline */ } }, 60000);
   setInterval(async () => { if (!S.user || !G.loaded || document.hidden) return; const s = G.status; if (!s || (s.thumbs >= s.total && (!s.ai || s.words >= s.total))) return; try { const ch = await loadLibrary(); if (ch) { await loadSide(); if (!V && !G.sel.size && !document.querySelector('.ppick,.psheet-bg,.modal')) renderView(true); } } catch { /* later */ } }, 90000);
 })();
